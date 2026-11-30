@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Statystyki · {{ label }}{% endblock %}
+{% block content %}
+<section class="head">
+  <div class="head__main">
+    <div class="weeknav">
+      <a class="iconbtn" href="/statystyki?miesiac={{ prev }}" aria-label="Poprzedni miesiąc"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></a>
+      <h1>{{ label }}</h1>
+      <a class="iconbtn" href="/statystyki?miesiac={{ next }}" aria-label="Następny miesiąc"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
+    </div>
+    {% if ms.weeks_missing and ms.weeks_counted %}
+      <p class="small muted">Bez rozesłanego grafiku (nie liczą się): {% for w in ms.weeks_missing %}{{ week_range(w) }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+    {% endif %}
+  </div>
+</section>
+
+{% if not ms.weeks_counted %}
+  <section class="card card__pad">
+    <p class="muted">W tym miesiącu nie ma jeszcze rozesłanego grafiku. Statystyki liczą się tylko z grafików rozesłanych pracownikom.</p>
+  </section>
+{% else %}
+
+<section class="kpis" aria-label="Podsumowanie miesiąca">
+  <div class="kpi">
+    <span class="eyebrow">Godziny zespołu</span>
+    <span class="kpi__value">{{ ms.total_hours }} h</span>
+  </div>
+  <div class="kpi">
+    <span class="eyebrow">Wynagrodzenia</span>
+    <span class="kpi__value">{{ pln(ms.total_pay) }}</span>
+    <span class="kpi__sub">stawka {{ rate }} zł/h</span>
+  </div>
+</section>
+
+<section class="card" aria-label="Statystyki pracowników">
+  <div class="scroll">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Pracownik</th>
+          <th scope="col" class="num-cell">Godziny</th>
+          <th scope="col" class="num-cell">Wynagrodzenie</th>
+          <th scope="col" class="num-cell" title="W ilu tygodniach osoba wysłała preferencje">Odpowiedzi</th>
+          <th scope="col" class="num-cell" title="Pola „wolę nie” zgłoszone w dniach tego miesiąca">„Wolę nie”</th>
+          <th scope="col" class="num-cell" title="Pola „nie mogę” zgłoszone w dniach tego miesiąca">„Nie mogę”</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+          <tr>
+            <th scope="row">{{ r.employee.name }}{% if not r.active %} <span class="badge">nieaktywny(a)</span>{% endif %}</th>
+            <td class="num-cell"><strong>{{ r.hours }} h</strong></td>
+            <td class="num-cell">{{ pln(r.pay) }}</td>
+            <td class="num-cell {% if r.responded_weeks < ms.weeks_counted|length %}text-warn{% endif %}">{{ r.responded_weeks }}/{{ ms.weeks_counted|length }}</td>
+            <td class="num-cell">{{ r.prefer_not_marked }}</td>
+            <td class="num-cell">{{ r.cannot_marked }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Razem</th>
+          <td class="num-cell"><strong>{{ ms.total_hours }} h</strong></td>
+          <td class="num-cell"><strong>{{ pln(ms.total_pay) }}</strong></td>
+          <td></td><td></td><td></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+
+<p class="hint">Liczą się tylko rozesłane grafiki w wersji końcowej (z ręcznymi poprawkami), także tygodnie jeszcze nieprzepracowane. Osoby nieaktywne pokazujemy, jeśli w tym miesiącu pracowały. Zmiana należy do miesiąca według swojej daty, więc tydzień na przełomie miesięcy dzieli się między oba. „Odpowiedzi”: w ilu tygodniach z grafikiem osoba wysłała preferencje; kto nie odpowiedział, nie ma zgłoszonych „wolę nie” ani „nie mogę”.</p>
+{% endif %}
+{% endblock %}

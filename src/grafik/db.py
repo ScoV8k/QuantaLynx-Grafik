@@ -437,6 +437,15 @@ def weeks_from(conn: sqlite3.Connection, start: date) -> list[Week]:
     return [_week(r) for r in rows]
 
 
+def published_weeks_between(conn: sqlite3.Connection, first: date, last: date) -> list[Week]:
+    """Rozesłane tygodnie, które mają choć jeden dzień w przedziale [first, last]."""
+    rows = conn.execute(
+        "SELECT * FROM weeks WHERE status = 'PUBLISHED' AND week_start BETWEEN ? AND ? ORDER BY week_start",
+        ((first - timedelta(days=6)).isoformat(), last.isoformat()),
+    )
+    return [_week(r) for r in rows]
+
+
 def get_week_by_id(conn: sqlite3.Connection, week_id: int) -> Week:
     row = conn.execute("SELECT * FROM weeks WHERE id = ?", (week_id,)).fetchone()
     if row is None:

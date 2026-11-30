@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from grafik import cycle, db
+from grafik import cycle, db, stats
 from grafik.domain import (
     ALL_SLOTS,
     DAY_NAMES,
@@ -24,6 +24,9 @@ from grafik.rules import Rule, Severity, Violation, blocking_violations
 
 MONTHS_GEN = ("stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września",
               "października", "listopada", "grudnia")
+MIN_YEAR, MAX_YEAR = 2000, 2100  # zakres miesięcy w statystykach (chroni przed przepełnieniem dat)
+MONTHS_NOM = ("styczeń", "luty", "marzec", "kwiecień", "maj", "czerwiec", "lipiec", "sierpień", "wrzesień",
+              "październik", "listopad", "grudzień")
 DAY_NAMES_FULL = ("Poniedziałek", "Wtorek", "Środa", "Czwartek", "Piątek", "Sobota", "Niedziela")
 SHIFT_LABEL = {Shift.MORNING: "7–15", Shift.EVENING: "15–23"}
 
@@ -86,6 +89,7 @@ class Row:
     no_response: bool
     over_limit: bool
     weekend_shifts: int
+    full: bool = False  # wypełniony limit tygodniowy (np. 40/40 h)
 
 
 @dataclass
@@ -150,6 +154,7 @@ def schedule_view(ov: cycle.WeekOverview, names: dict[int, str] | None = None) -
             no_response=e.id not in ov.preferences and ov.week.status is not WeekStatus.DRAFT,
             over_limit=e.id in over,
             weekend_shifts=schedule.weekend_shifts_of(e.id),
+            full=bool(e.weekly_hours_limit) and hours >= e.weekly_hours_limit,
         ))
     coverage = [
         [Coverage(s, len([i for i in schedule.employees_on(s) if i in active]), schedule.empty_reasons.get(s))
@@ -223,3 +228,46 @@ def slot_title(start: date, slot: Slot) -> str:
 
 def all_slots() -> tuple[Slot, ...]:
     return ALL_SLOTS
+
+
+# --- statystyki miesiąca ------------------------------------------------------------
+
+
+def parse_month(value: str | None, today: date) -> tuple[int, int]:
+    """`2026-11` -> (2026, 11); niepoprawna wartość lub rok spoza 2000–2100 = bieżący miesiąc."""
+    try:
+        year, month = (int(p) for p in (value or "").split("-"))
+        date(year, month, 1)
+    except ValueError:
+        return today.year, today.month
+    if not MIN_YEAR <= year <= MAX_YEAR:
+        return today.year, today.month
+    return year, month
+
+
+def shift_month(year: int, month: int, delta: int) -> str:
+    idx = year * 12 + month - 1 + delta
+    return f"{idx // 12:04d}-{idx % 12 + 1:02d}"
+
+
+def month_label(year: int, month: int) -> str:
+    return f"{MONTHS_NOM[month - 1].capitalize()} {year}"
+
+
+def short_date(d: date) -> str:
+    return f"{d.day}.{d.month:02d}"
+
+
+def week_range(start: date) -> str:
+    end = start + timedelta(days=6)
+    return f"{short_date(start)}–{short_date(end)}"
+
+
+def pln(amount: int) -> str:
+    """1280 -> „1 280 zł” (spacja niełamliwa między tysiącami)."""
+    return f"{amount:,}".replace(",", "\u00a0") + "\u00a0zł"
+
+
+def stats_rows(ms: stats.MonthStats) -> list[stats.EmployeeMonth]:
+    """Osoby z największą liczbą godzin na górze."""
+    return sorted(ms.rows, key=lambda r: (-r.hours, r.employee.name))

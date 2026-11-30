@@ -193,6 +193,7 @@
               </th>
               {% for day_cells in r.cells %}
                 {% set d = days[loop.index0] %}
+                {% set d_index = loop.index0 %}
                 <td class="{% if d.weekend %}sched__we{% endif %}">
                   <div class="cellstack">
                   {% for c in day_cells %}
@@ -205,14 +206,20 @@
                       <span class="{{ cls }}">{{ lbl }}</span>
                     {% endif %}
                   {% else %}
-                    <span class="sched__off" aria-label="wolne">·</span>
+                    {% if editable %}
+                      <button type="button" class="sched__off" hx-get="/tydzien/{{ week.id }}/dzien/{{ d_index }}?osoba={{ r.employee.id }}" hx-target="#overlay"
+                        aria-label="{{ r.employee.name }}, {{ d.short }}: wolne – edytuj dzień">·</button>
+                    {% else %}
+                      <span class="sched__off" aria-label="wolne">·</span>
+                    {% endif %}
                   {% endfor %}
                   </div>
                 </td>
               {% endfor %}
               <td class="sched__hours">
                 <span class="{% if r.over_limit %}text-bad{% endif %}"><strong>{{ r.hours }} h</strong> / {{ r.employee.weekly_hours_limit }}</span>
-                <span class="bar" aria-hidden="true"><span style="width: {{ r.pct }}%"></span></span>
+                <span class="bar {% if r.full %}bar--full{% endif %}" aria-hidden="true"><span style="width: {{ r.pct }}%"></span></span>
+                {% if r.full %}<span class="sr">limit wypełniony</span>{% endif %}
               </td>
             </tr>
           {% endfor %}
@@ -246,6 +253,7 @@
     <span><i class="legend__sw chip--e"></i>Popołudniowa 15–23</span>
     <span><i class="legend__sw legend__sw--pn"></i>Zgłoszono „wolę nie”</span>
     <span><i class="legend__sw legend__sw--bad"></i>Łamie zasadę</span>
+    <span><i class="legend__bar"></i>Wypełniony limit godzin</span>
     {% if editable %}<span>Kliknij zmianę lub obsadę, aby ją zmienić.</span>{% endif %}
   </div>
 

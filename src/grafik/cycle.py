@@ -14,7 +14,7 @@ import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
-from grafik import db
+from grafik import db, stats
 from grafik.config import Settings
 from grafik.domain import (
     NOTE_MAX_CHARS,
@@ -544,3 +544,15 @@ def _actions_with_neighbours(conn: sqlite3.Connection, week: db.Week) -> set[str
     if db.next_week_scheduled(conn, week.week_start):
         actions.discard(CLEAR)
     return actions
+
+
+def month_overview(conn: sqlite3.Connection, year: int, month: int) -> stats.MonthStats:
+    """Statystyki miesiąca z rozesłanych grafików (stan końcowy po poprawkach).
+    Aktywni zawsze, nieaktywni tylko wtedy, gdy w tym miesiącu pracowali."""
+    first, last = stats.month_bounds(year, month)
+    weeks = [
+        stats.WeekData(w.week_start, db.load_schedule(conn, w.id), db.load_preferences(conn, w.id))
+        for w in db.published_weeks_between(conn, first, last)
+    ]
+    active = {e.id for e in db.list_employees(conn)}
+    return stats.monthly_stats(year, month, db.list_employees(conn, active_only=False), weeks, active)

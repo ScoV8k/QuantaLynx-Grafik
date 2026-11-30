@@ -1190,3 +1190,267 @@ def test_publish_notifier_error_message_says_published_but_not_sent(demo, db_pat
     assert kind == "err"
     assert text.startswith("Grafik opublikowany (wersja 1), ale wysyłka nie powiodła się")
     assert text.count("nie powiodła się") == 1 and "brak sieci" in text
+
+
+# --- statystyki miesiąca (/statystyki) -------------------------------------------------
+
+
+def test_stats_page_renders_on_empty_database(client):
+    r = client.get("/statystyki")
+    assert r.status_code == 200 and "Listopad 2026" in r.text
+
+
+def test_stats_page_defaults_to_current_month(demo):
+    client, _, _ = demo
+    r = client.get("/statystyki")
+    assert r.status_code == 200
+    assert "Listopad 2026" in r.text  # TODAY = 2026-11-30
+    assert "Godziny zespołu" in r.text  # demo ma rozesłane tygodnie w listopadzie
+
+
+def test_stats_page_for_given_month(demo):
+    client, _, _ = demo
+    r = client.get("/statystyki?miesiac=2026-12")
+    assert r.status_code == 200 and "Grudzień 2026" in r.text
+    assert "miesiac=2026-11" in r.text and "miesiac=2027-01" in r.text
+
+
+def test_stats_page_with_invalid_month_falls_back_to_current(demo):
+    client, _, _ = demo
+    for value in ("zle", "2026-13", "2026"):
+        r = client.get(f"/statystyki?miesiac={value}")
+        assert r.status_code == 200 and "Listopad 2026" in r.text
+
+
+def test_navigation_has_stats_link(client):
+    html = client.get("/tydzien").text
+    assert '<a href="/statystyki"' in html and ">Statystyki</a>" in html
+
+
+# --- grafik tygodnia: wypełniony limit i puste komórki ------------------------------------
+
+
+def _schedule(db_path, week_id: int):
+    conn = db.connect(db_path)
+    try:
+        return db.load_schedule(conn, week_id)
+    finally:
+        conn.close()
+
+
+def _person_rows(html: str) -> dict[str, str]:
+    """Nazwisko (tak jak w HTML) -> fragment wiersza grafiku tej osoby."""
+    tbody = html.split('<table class="sched">')[1].split("<tbody>")[1].split("</tbody>")[0]
+    out = {}
+    for chunk in tbody.split("<tr>")[1:]:
+        m = re.search(r'class="sched__person">([^<]*)<', chunk)
+        if m:
+            out[m.group(1)] = chunk
+    return out
+
+
+def test_week_bar_is_full_only_when_hours_reach_limit(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    schedule = _schedule(db_path, week_id)
+    worked = [i for i in ids if schedule.hours_of(i) > 0]
+    full_id, below_id = worked[0], worked[1]
+    conn = db.connect(db_path)
+    db.update_employee(conn, full_id, weekly_hours_limit=schedule.hours_of(full_id))
+    db.update_employee(conn, below_id, weekly_hours_limit=schedule.hours_of(below_id) + 8)
+    names = {e.id: e.name for e in db.list_employees(conn)}
+    conn.close()
+
+    rows = _person_rows(client.get("/tydzien").text)
+    assert "bar--full" in rows[html_lib.escape(names[full_id])]
+    assert "bar--full" not in rows[html_lib.escape(names[below_id])]
+
+
+def test_week_bar_full_after_limit_change_through_panel(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    schedule = _schedule(db_path, week_id)
+    eid = next(i for i in ids if schedule.hours_of(i) > 0)
+    name = html_lib.escape(_names(db_path)[eid])
+    client.post(f"/pracownicy/{eid}/limit", data={"limit": str(schedule.hours_of(eid))})
+    assert "bar--full" in _person_rows(client.get("/tydzien").text)[name]
+
+
+def test_empty_cells_in_editable_week_open_day_editor(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    schedule = _schedule(db_path, week_id)
+    eid = ids[0]
+    off_days = [d for d in range(7) if not any(s.day == d for s in schedule.slots_of(eid))]
+    assert off_days
+    html = client.get("/tydzien").text
+    for d in off_days:
+        assert f'hx-get="/tydzien/{week_id}/dzien/{d}?osoba={eid}"' in html
+
+
+def _current_tab(html: str) -> str:
+    m = re.search(r'shifttabs__tab--on"[^>]*>\s*([^\s<]+)', html)
+    assert m, "brak aktywnej zakładki zmiany"
+    return m.group(1)
+
+
+def test_day_editor_shows_shift_tabs_and_focused_person(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/dzien/2?osoba={ids[0]}")
+    assert r.status_code == 200
+    assert "shifttabs" in r.text
+    assert r.text.count("cand--focus") == 1
+
+
+def test_day_editor_opens_morning_when_day_is_fully_staffed(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    schedule = _schedule(db_path, week_id)
+    from grafik.domain import Shift, Slot
+    day = next(d for d in range(7)
+               if len(schedule.employees_on(Slot(d, Shift.MORNING))) == 2
+               and len(schedule.employees_on(Slot(d, Shift.EVENING))) == 2)
+    assert _current_tab(client.get(f"/tydzien/{week_id}/dzien/{day}").text) == "7–15"
+
+
+def test_day_editor_opens_first_understaffed_shift(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    from grafik.domain import Shift, Slot
+    evening = _schedule(db_path, week_id).employees_on(Slot(3, Shift.EVENING))
+    client.post(f"/tydzien/{week_id}/zmiana/3/evening", data={"employee": [str(evening[0])]}, headers=HX)
+    html = client.get(f"/tydzien/{week_id}/dzien/3?osoba={ids[0]}").text
+    assert _current_tab(html) == "15–23"
+    assert "1/2" in html
+
+
+def test_day_editor_unknown_day_is_404(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    assert client.get(f"/tydzien/{week_id}/dzien/9").status_code == 404
+    assert client.get(f"/tydzien/{week_id}/dzien/-1").status_code == 404
+    assert client.get("/tydzien/9999/dzien/0").status_code == 404
+
+
+def test_day_editor_without_osoba_has_no_focus(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/dzien/0?osoba=abc")
+    assert r.status_code == 200 and "cand--focus" not in r.text
+
+
+def test_past_published_week_has_no_empty_cell_buttons(demo):
+    client, _, _ = demo
+    html = client.get(f"/tydzien?od={(PLANNED - timedelta(days=14)).isoformat()}").text
+    table = html.split('<table class="sched">')[1].split("</table>")[0]
+    assert "/dzien/" not in table
+    assert '<button type="button" class="sched__off"' not in table
+    assert 'class="sched__off"' in table
+
+
+@pytest.mark.parametrize("value", ["0001-01", "9999-12", "1999-12", "2101-01"])
+def test_stats_page_with_out_of_range_year_falls_back_to_current(demo, value):
+    client, _, _ = demo
+    r = client.get(f"/statystyki?miesiac={value}")
+    assert r.status_code == 200
+    assert "Listopad 2026" in r.text
+
+
+def test_stats_rows_sorted_by_hours_then_name():
+    from grafik import stats
+    from grafik.domain import Employee
+    from grafik.web import views
+
+    rows = [stats.EmployeeMonth(Employee(i, n), shifts=s) for i, n, s in
+            [(1, "Zofia Testowa", 2), (2, "Adam Próbny", 2), (3, "Bogdan Wzorcowy", 5)]]
+    ms = stats.MonthStats(2026, 11, rows, [], [])
+    assert [r.employee.id for r in views.stats_rows(ms)] == [3, 2, 1]
+
+
+def test_stats_page_marks_inactive_employee_who_worked(demo, db_path):
+    client, _, _ = demo
+    conn = db.connect(db_path)
+    from grafik import cycle
+
+    ms = cycle.month_overview(conn, 2026, 11)
+    worker = next(r.employee for r in ms.rows if r.hours > 0)
+    db.deactivate_employee(conn, worker.id)
+    conn.close()
+    tbody = client.get("/statystyki?miesiac=2026-11").text.split("<tbody>")[1].split("</tbody>")[0]
+    row = next(c for c in tbody.split("<tr>") if html_lib.escape(worker.name) in c)
+    assert "nieaktywny(a)" in row
+
+
+def test_edit_routes_refuse_non_editable_week(demo):
+    client, week_id, _ = demo  # tydzień planowany w stanie DRAFT
+    assert client.get(f"/tydzien/{week_id}/dzien/0").status_code == 409
+    assert client.get(f"/tydzien/{week_id}/zmiana/0/morning").status_code == 409
+
+
+def test_edit_routes_refuse_past_published_week(demo, db_path):
+    client, _, _ = demo
+    conn = db.connect(db_path)
+    past = db.get_week(conn, PLANNED - timedelta(days=14))
+    conn.close()
+    assert past.status is WeekStatus.PUBLISHED
+    assert client.get(f"/tydzien/{past.id}/dzien/0").status_code == 409
+    assert client.get(f"/tydzien/{past.id}/zmiana/0/evening").status_code == 409
+
+
+def test_shift_tab_keeps_focused_person(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    html = client.get(f"/tydzien/{week_id}/zmiana/2/morning?osoba={ids[0]}").text
+    assert f'hx-get="/tydzien/{week_id}/zmiana/2/evening?osoba={ids[0]}"' in html
+    assert html.count("cand--focus") == 1
+
+
+def test_week_bar_is_full_when_hours_exceed_limit(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    schedule = _schedule(db_path, week_id)
+    eid = next(i for i in ids if schedule.hours_of(i) > 8)
+    conn = db.connect(db_path)
+    db.update_employee(conn, eid, weekly_hours_limit=schedule.hours_of(eid) - 8)
+    name = html_lib.escape(db.get_employee(conn, eid).name)
+    conn.close()
+    assert "bar--full" in _person_rows(client.get("/tydzien").text)[name]
+
+
+def test_stats_table_shows_pay_formatted_with_pln(demo):
+    client, _, _ = demo
+    html = client.get("/statystyki?miesiac=2026-11").text
+    tbody = html.split('<table class="table">')[1].split("<tbody>")[1].split("</tbody>")[0]
+    assert "Wynagrodzenie" in html and "Razem" in html
+    assert re.search(r"\d[\d\u00a0]*\u00a0zł", tbody), "brak kwoty w formacie pln()"
+
+
+def test_pln_formats_thousands_with_nonbreaking_space():
+    from grafik.web import views
+
+    assert views.pln(1280) == "1 280 zł"
+    assert views.pln(0) == "0 zł"
+
+
+def test_stats_page_pay_matches_month_overview(demo, db_path):
+    from grafik import cycle
+    from grafik.web import views
+
+    client, _, _ = demo
+    conn = db.connect(db_path)
+    ms = cycle.month_overview(conn, 2026, 11)
+    conn.close()
+    assert ms.total_pay > 0
+    tfoot = client.get("/statystyki?miesiac=2026-11").text.split("<tfoot>")[1].split("</tfoot>")[0]
+    assert views.pln(ms.total_pay) in tfoot
+    assert f"{ms.total_hours} h" in tfoot
+
+
+# --- regresja: układ strony tygodnia (.split) -----------------------------------------------
+
+
+def test_collecting_week_renders_split_layout(demo):
+    client, week_id, _ = demo
+    client.post(f"/tydzien/{week_id}/start")
+    html = client.get("/tydzien").text
+    assert '<div class="split">' in html
+
+
+def test_css_defines_split_selector_exactly_once():
+    from pathlib import Path
+
+    import grafik.web
+
+    css = (Path(grafik.web.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+    assert len(re.findall(r"(?:^|[\s,}])\.split\s*[{,]", css)) == 1

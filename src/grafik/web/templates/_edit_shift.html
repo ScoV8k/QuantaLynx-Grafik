@@ -9,15 +9,26 @@
       <button type="button" class="iconbtn" data-close aria-label="Zamknij"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
 
+    {% if tabs %}
+      <div class="shifttabs" role="group" aria-label="Zmiana tego dnia">
+        {% for t in tabs %}
+          <button type="button" class="shifttabs__tab {% if t.current %}shifttabs__tab--on{% endif %}"
+            {% if t.current %}aria-pressed="true"{% else %}aria-pressed="false" hx-get="/tydzien/{{ week.id }}/zmiana/{{ t.slot.day }}/{{ t.slot.shift.name|lower }}{% if focus %}?osoba={{ focus }}{% endif %}" hx-target="#overlay"{% endif %}>
+            {{ t.label }} <span class="shifttabs__count {% if t.count < staff %}shifttabs__count--gap{% endif %}">{{ t.count }}/{{ staff }}</span>
+          </button>
+        {% endfor %}
+      </div>
+    {% endif %}
+
     <div class="drawer__count row-between">
       <strong>Kto pracuje</strong>
-      <span class="muted small">wybrano <strong class="text-accent" data-count>{{ people|selectattr('checked')|list|length }}</strong> z 2</span>
+      <span class="muted small">wybrano <strong class="text-accent" data-count>{{ people|selectattr('checked')|list|length }}</strong> z {{ staff }}</span>
     </div>
 
     <ul class="cands">
       {% for p in people %}
         <li>
-          <label class="cand {% if p.problems %}cand--problem{% endif %}">
+          <label class="cand {% if p.problems %}cand--problem{% endif %} {% if focus == p.employee.id %}cand--focus{% endif %}">
             <input type="checkbox" name="employee" value="{{ p.employee.id }}" {% if p.checked %}checked{% endif %}>
             <span class="cand__who">
               <span class="cand__name">{{ p.employee.name }}</span>

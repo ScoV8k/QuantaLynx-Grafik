@@ -16,6 +16,7 @@ import pytest
 from conftest import (
     add_db_employees,
     cannot_everywhere,
+    generate_week,
     link_telegram,
     make_preferences,
     make_rotation_schedule,
@@ -1578,3 +1579,67 @@ def test_edit_after_clear_is_rejected_and_leaves_no_assignments(conn, week, ids,
         cycle.edit_slot(conn, week.id, Slot(0, Shift.MORNING), ids[:2])
     assert not db.has_schedule(conn, week.id)
     assert status_of(conn, week.id) is WeekStatus.COLLECTING
+
+
+# --- statystyki miesiąca (cycle.month_overview) --------------------------------------
+
+
+def _row(ms, employee_id: int):
+    return next(r for r in ms.rows if r.employee.id == employee_id)
+
+
+def test_month_overview_counts_published_week_started_in_previous_month(conn, ids):
+    publish_week(conn, PREV, make_schedule({MON_M: ids[:2], Slot(1, Shift.MORNING): ids[:2]}))  # 30.11 i 1.12
+    ms = cycle.month_overview(conn, 2026, 12)
+    assert ms.weeks_counted == [PREV]
+    assert _row(ms, ids[0]).shifts == 1  # tylko wtorek 1.12
+
+
+def test_month_overview_ignores_generated_week(conn, ids):
+    publish_week(conn, PREV, make_schedule())
+    generate_week(conn, WEEK, make_schedule({MON_M: ids[:2]}))
+    ms = cycle.month_overview(conn, 2026, 12)
+    assert ms.weeks_counted == [PREV]
+    assert WEEK in ms.weeks_missing
+    assert _row(ms, ids[0]).shifts == 0
+
+
+def test_month_overview_ignores_published_week_outside_month(conn, ids):
+    publish_week(conn, date(2026, 11, 23), make_schedule({MON_M: ids[:2]}))
+    ms = cycle.month_overview(conn, 2026, 12)
+    assert ms.weeks_counted == []
+
+
+def test_month_overview_uses_final_schedule_after_correction(conn, ids):
+    week = publish_week(conn, PREV, make_schedule({Slot(1, Shift.MORNING): ids[:2]}))
+    cycle.edit_slot(conn, week.id, Slot(1, Shift.MORNING), [ids[2], ids[3]])
+    ms = cycle.month_overview(conn, 2026, 12)
+    assert _row(ms, ids[0]).shifts == 0 and _row(ms, ids[2]).shifts == 1
+
+
+def test_month_overview_shows_inactive_employee_who_worked_in_month(conn, ids):
+    publish_week(conn, PREV, make_schedule({Slot(1, Shift.MORNING): ids[:2]}))
+    db.deactivate_employee(conn, ids[0])
+    ms = cycle.month_overview(conn, 2026, 12)
+    gone = _row(ms, ids[0])
+    assert (gone.active, gone.hours) == (False, 8)
+    assert _row(ms, ids[1]).active
+    assert ms.total_hours == 16  # wynagrodzenie osoby nieaktywnej nadal się należy
+
+
+def test_month_overview_hides_inactive_employee_without_shifts(conn, ids):
+    publish_week(conn, PREV, make_schedule({Slot(1, Shift.MORNING): ids[1:3]}))
+    db.deactivate_employee(conn, ids[0])
+    ms = cycle.month_overview(conn, 2026, 12)
+    assert ids[0] not in {r.employee.id for r in ms.rows}
+
+
+def test_month_overview_reads_preferences_from_db(conn, ids):
+    week = db.get_or_create_week(conn, PREV)
+    db.save_preferences(conn, week.id, make_preferences(ids[0], [
+        (Slot(1, Shift.MORNING), Availability.PREFER_NOT), (Slot(2, Shift.EVENING), Availability.CANNOT)]))
+    publish_week(conn, PREV, make_schedule({Slot(1, Shift.MORNING): ids[:2]}))
+    ms = cycle.month_overview(conn, 2026, 12)
+    r = _row(ms, ids[0])
+    assert (r.responded_weeks, r.prefer_not_marked, r.cannot_marked) == (1, 1, 1)
+    assert _row(ms, ids[1]).responded_weeks == 0

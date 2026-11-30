@@ -14,6 +14,7 @@ STAFF_PER_SHIFT = 2
 DEFAULT_WEEKLY_HOURS_LIMIT = 40
 WEEKEND_HISTORY_WEEKS = 2
 NOTE_MAX_CHARS = 200  # uwaga do preferencji (bot i symulator)
+HOURLY_RATE_PLN = 32  # stawka godzinowa do statystyk miesięcznych
 
 
 class Shift(Enum):

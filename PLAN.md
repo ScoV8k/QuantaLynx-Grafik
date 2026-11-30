@@ -123,6 +123,13 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
   - menadżerka może odłączyć konto Telegram (bot informuje tę osobę);
   - „Wyczyść grafik” dla tygodnia, który się nie zaczął: przydziały znikają, preferencje zostają, tydzień wraca do zbierania; rozesłany grafik jest wycofywany (licznik `withdrawals` + trigger, przestaje liczyć się do historii, bot informuje pracowników); zablokowane, gdy kolejny tydzień ma już grafik.
 
+## Etap 6b: Statystyki miesięczne i wygoda edycji (dodane 30.11)
+**Pliki:** `stats.py`, `cycle.month_overview`, `db.published_weeks_between`, `web/templates/stats.html`, `tests/test_stats.py`
+- Zakładka „Statystyki” (`/statystyki?miesiac=RRRR-MM`): tylko rozesłane tygodnie (stan końcowy); aktywni zawsze, nieaktywni tylko z godzinami w danym miesiącu (wynagrodzenie się należy); zmiana należy do miesiąca według daty dnia (tydzień na przełomie dzieli się).
+- Pracownik: godziny w miesiącu (bez limitu górnego), wynagrodzenie przy stawce 32 zł/h (`HOURLY_RATE_PLN`), odpowiedzi na preferencje (tygodnie z odpowiedzią / tygodnie z grafikiem), zgłoszone „wolę nie” i „nie mogę” w dniach miesiąca. Zespół: suma godzin i wynagrodzeń. Bez eksportu CSV.
+- Grafik tygodnia: wypełniony limit (np. 40/40 h) = czerwony pasek w kolumnie godzin; tylko panel, nie obrazek.
+- Klik w pustą komórkę grafiku otwiera edycję dnia (okno zmiany z przełącznikiem 7–15 / 15–23, najpierw niepełna zmiana, klikniętą osobę wyróżniono).
+
 ## Etap 7: Domknięcie (~1 h)
 - Uruchomienie od zera na czystym klonie zgodnie z README.
 - README: sekcje wymagane w zadaniu piszesz sam. Ja mogę tylko zebrać notatki o decyzjach i pomyłkach agenta.

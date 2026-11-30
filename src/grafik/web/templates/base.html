@@ -18,6 +18,7 @@
       <nav class="nav" aria-label="Główne">
         <a href="/tydzien" {% if nav == 'week' %}aria-current="page"{% endif %}>Tydzień</a>
         <a href="/pracownicy" {% if nav == 'emp' %}aria-current="page"{% endif %}>Pracownicy</a>
+        <a href="/statystyki" {% if nav == 'stats' %}aria-current="page"{% endif %}>Statystyki</a>
         <a href="/symulator" {% if nav == 'sim' %}aria-current="page"{% endif %}>Symulator</a>
       </nav>
       {% if telegram %}

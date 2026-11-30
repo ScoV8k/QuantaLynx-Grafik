@@ -17,7 +17,18 @@ from starlette.concurrency import run_in_threadpool
 
 from grafik import cycle, db
 from grafik.config import Settings
-from grafik.domain import ALL_SLOTS, NOTE_MAX_CHARS, Availability, Preferences, Shift, Slot, WeekStatus, upcoming_week_start
+from grafik.domain import (
+    ALL_SLOTS,
+    HOURLY_RATE_PLN,
+    NOTE_MAX_CHARS,
+    STAFF_PER_SHIFT,
+    Availability,
+    Preferences,
+    Shift,
+    Slot,
+    WeekStatus,
+    upcoming_week_start,
+)
 from grafik.render import download_image, telegram_image
 from grafik.web import views
 
@@ -276,22 +287,50 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
 
     # ---- edycja zmiany (panel boczny) ----
 
-    @app.get("/tydzien/{week_id}/zmiana/{day}/{shift}", response_class=HTMLResponse)
-    def edit_form(request: Request, week_id: int, day: int, shift: str, conn: sqlite3.Connection = Conn) -> Response:
-        week, slot = _week_or_404(conn, week_id), _slot(day, shift)
-        if week is None or slot is None:
-            return HTMLResponse("", status_code=404)
-        schedule = db.load_schedule(conn, week_id)
+    def _edit_drawer(request: Request, conn: sqlite3.Connection, week: db.Week, slot: Slot,
+                     focus: int | None = None) -> Response:
+        schedule = db.load_schedule(conn, week.id)
         employees = db.list_employees(conn)
         nxt = db.get_week(conn, week.week_start + timedelta(days=7))
         next_monday = (frozenset(db.load_schedule(conn, nxt.id).employees_on(Slot(0, Shift.MORNING)))
                        if nxt else frozenset())
-        people = views.candidates(employees, db.load_preferences(conn, week_id), schedule,
+        people = views.candidates(employees, db.load_preferences(conn, week.id), schedule,
                                   db.build_history(conn, week.week_start), slot, next_monday)
-        return _render(request, "_edit_shift.html", week=week, slot=slot, people=people,
+        active = {e.id for e in employees}
+        tabs = [{"slot": s, "label": views.SHIFT_LABEL[s.shift], "current": s == slot,
+                 "count": len([i for i in schedule.employees_on(s) if i in active])}
+                for s in (Slot(slot.day, Shift.MORNING), Slot(slot.day, Shift.EVENING))]
+        return _render(request, "_edit_shift.html", week=week, slot=slot, people=people, tabs=tabs, focus=focus,
+                       staff=STAFF_PER_SHIFT,
                        title=views.slot_title(week.week_start, slot), shift_label=views.SHIFT_LABEL[slot.shift],
                        reason=schedule.empty_reasons.get(slot, ""),
                        sunday_evening=slot == Slot(6, Shift.EVENING))
+
+    @app.get("/tydzien/{week_id}/zmiana/{day}/{shift}", response_class=HTMLResponse)
+    def edit_form(request: Request, week_id: int, day: int, shift: str, osoba: str | None = None,
+                  conn: sqlite3.Connection = Conn) -> Response:
+        week, slot = _week_or_404(conn, week_id), _slot(day, shift)
+        if week is None or slot is None:
+            return HTMLResponse("", status_code=404)
+        if cycle.EDIT not in cycle.available_actions(week):
+            return HTMLResponse("", status_code=409)
+        return _edit_drawer(request, conn, week, slot, _int(osoba))
+
+    @app.get("/tydzien/{week_id}/dzien/{day}", response_class=HTMLResponse)
+    def edit_day(request: Request, week_id: int, day: int, osoba: str | None = None,
+                 conn: sqlite3.Connection = Conn) -> Response:
+        """Edycja dnia (klik w pustą komórkę): otwiera pierwszą niepełną zmianę tego dnia, inaczej 7–15."""
+        week = _week_or_404(conn, week_id)
+        if week is None or not 0 <= day <= 6:
+            return HTMLResponse("", status_code=404)
+        if cycle.EDIT not in cycle.available_actions(week):
+            return HTMLResponse("", status_code=409)
+        schedule = db.load_schedule(conn, week_id)
+        active = {e.id for e in db.list_employees(conn)}
+        shifts = (Slot(day, Shift.MORNING), Slot(day, Shift.EVENING))
+        slot = next((s for s in shifts if len([i for i in schedule.employees_on(s) if i in active]) < STAFF_PER_SHIFT),
+                    shifts[0])
+        return _edit_drawer(request, conn, week, slot, _int(osoba))
 
     @app.post("/tydzien/{week_id}/zmiana/{day}/{shift}")
     def edit_save(request: Request, week_id: int, day: int, shift: str,
@@ -437,6 +476,17 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         return _back(_week_url(week), ok=info)
 
     # ---- symulator ----
+
+    # ---- statystyki ----
+
+    @app.get("/statystyki", response_class=HTMLResponse)
+    def stats_page(request: Request, miesiac: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
+        year, month = views.parse_month(miesiac, db._today())
+        ms = cycle.month_overview(conn, year, month)
+        return _render(request, "stats.html", nav="stats", ms=ms, rows=views.stats_rows(ms),
+                       label=views.month_label(year, month),
+                       prev=views.shift_month(year, month, -1), next=views.shift_month(year, month, 1),
+                       week_range=views.week_range, pln=views.pln, rate=HOURLY_RATE_PLN)
 
     @app.get("/symulator", response_class=HTMLResponse)
     def simulator(request: Request, osoba: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
