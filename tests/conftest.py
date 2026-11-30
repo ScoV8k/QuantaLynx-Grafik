@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
+from datetime import date
+
 import pytest
 
 from grafik.domain import (
@@ -110,3 +112,65 @@ def empty_history() -> History:
 @pytest.fixture
 def preferences_factory() -> Callable[..., Preferences]:
     return make_preferences
+
+
+# --- baza danych (tests/test_db.py, tests/test_seed.py) ---------------------------
+
+
+def add_db_employees(conn, count: int = 7, limits: dict[int, int] | None = None) -> list[Employee]:
+    """Dodaje `count` fikcyjnych osób do bazy (kolejne nazwiska z FICTIONAL_NAMES, unikalne)."""
+    from grafik import db
+
+    limits = limits or {}
+    out = []
+    for i in range(count):
+        name = FICTIONAL_NAMES[i % len(FICTIONAL_NAMES)] + ("" if i < len(FICTIONAL_NAMES) else f" {i}")
+        out.append(db.add_employee(conn, name, limits.get(i + 1, DEFAULT_WEEKLY_HOURS_LIMIT)))
+    return out
+
+
+def make_schedule(entries: dict[Slot, list[int]] | None = None,
+                  empty_reasons: dict[Slot, str] | None = None) -> Schedule:
+    """Grafik z podanych slotów; pozostałe sloty puste (bez powodu)."""
+    from grafik.domain import ALL_SLOTS
+
+    assignments = {s: [] for s in ALL_SLOTS}
+    assignments.update({s: list(ids) for s, ids in (entries or {}).items()})
+    return Schedule(assignments=assignments, empty_reasons=dict(empty_reasons or {}))
+
+
+def publish_week(conn, week_start, schedule: Schedule):
+    """Tworzy tydzień, zapisuje grafik (source='solver') i przeprowadza go do PUBLISHED."""
+    from grafik import db
+    from grafik.domain import WeekStatus
+
+    week = db.get_or_create_week(conn, week_start)
+    db.save_schedule(conn, week.id, schedule, today=week_start)  # zapis "w tamtym czasie", także dla minionych tygodni
+    db.set_week_status(conn, week.id, WeekStatus.GENERATED, solver_status="OPTIMAL")
+    db.set_week_status(conn, week.id, WeekStatus.PUBLISHED)
+    return db.get_week_by_id(conn, week.id)
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return tmp_path / "t.db"
+
+
+@pytest.fixture
+def conn(db_path):
+    from grafik import db
+
+    c = db.connect(db_path)
+    yield c
+    c.close()
+
+
+TODAY = date(2026, 11, 30)  # stała data "dzisiaj" w testach bazy: tydzień 2026-11-30 trwa, 2026-12-07 planowany
+
+
+@pytest.fixture(autouse=True)
+def _fixed_today(monkeypatch):
+    """Testy nie mogą zależeć od zegara: blokada minionych tygodni liczy się od TODAY."""
+    from grafik import db
+
+    monkeypatch.setattr(db, "_today", lambda: TODAY)

@@ -30,6 +30,8 @@ Miękkie: unikanie „wolę nie”, równe godziny, sprawiedliwy podział weeken
 Ustalenia: domyślny limit 40 h/tydz. (per pracownik), weekend = sobota + niedziela, sprawiedliwość weekendów liczona z 2 poprzednich tygodni + bieżącego.
 Równe godziny = proporcjonalnie do limitu osoby (nie bezwzględnie). Nowa osoba bez historii weekendów = średnia zespołu; osoba z historią bez weekendów musi mieć w `History` jawne 0.
 Brak odpowiedzi oznacza, że pracownik jest dostępny i dostaje znacznik w grafiku.
+Publikacja: opublikowany grafik można poprawiać ręcznie (nagła zmiana) i rozesłać ponownie; solver go nie nadpisuje; tygodni, które minęły, nie wolno zmieniać. Historia = grafik końcowy z tygodni PUBLISHED, tylko aktywni, niepełne okno skalowane do 2 tygodni.
+Daty w testach: `db._today()` ustalane w `conftest.py` (TODAY = 2026-11-30); kod nie może zależeć od zegara bez możliwości podmiany.
 
 ## Zasady pracy
 - Małe kroki, ale commit obejmuje spójną, działającą całość (np. moduł + testy, poprawki po review). Drobiazgi (jedna linia w .gitignore, literówka) dołączaj do najbliższego sensownego commita, nie commituj ich osobno. Nigdy nie squashować.

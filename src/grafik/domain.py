@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from enum import Enum
 
 DAYS_IN_WEEK = 7
@@ -23,6 +24,18 @@ class Availability(Enum):
     CAN = "mogę"
     PREFER_NOT = "wolę nie"
     CANNOT = "nie mogę"
+
+
+class WeekStatus(Enum):
+    DRAFT = "DRAFT"
+    COLLECTING = "COLLECTING"
+    GENERATED = "GENERATED"
+    PUBLISHED = "PUBLISHED"
+
+
+def upcoming_week_start(today: date) -> date:
+    """Poniedziałek tygodnia, który planujemy: zawsze następny (w poniedziałek też za 7 dni)."""
+    return today + timedelta(days=7 - today.weekday())
 
 
 @dataclass(frozen=True)

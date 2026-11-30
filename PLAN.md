@@ -52,24 +52,24 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 **Gotowe, gdy:** solver na realistycznych danych (8–10 osób) daje poprawny grafik w < 2 s.
 
 ## Etap 3: Baza SQLite + cykl tygodnia (~1,5 h)
-**Pliki:** `db.py`, `cycle.py`, `tests/test_cycle.py`
-- Tabele:
-  - `employees` (z `telegram_id`, `link_status`),
-  - `weeks` (data poniedziałku, status),
-  - `preferences`,
-  - `assignments`,
-  - `empty_shifts`.
-- Historia to po prostu poprzednie tygodnie w tych samych tabelach.
+### 3a. Baza (`db.py`, `seed.py`, `tests/test_db.py`)
+- `sqlite3` ze stdlib, bez ORM. `PRAGMA foreign_keys=ON`, WAL, `user_version` jako wersja schematu.
+- Tabele: `employees` (miękkie usuwanie `active`, `telegram_user_id` po potwierdzeniu), `link_requests`, `weeks` (poniedziałek ISO, status, `solver_status`), `preferences` (wiersz = odpowiedź; PK blokuje drugie wysłanie), `preference_cells`, `assignments` (`source` solver/manual), `empty_shifts`.
+- Funkcje zwracają obiekty z `domain.py`; przejścia stanów należą do `cycle.py`.
+- `assignments` trzyma stan końcowy po edycjach menadżerki (to on liczy się do historii).
+- Po publikacji (rozesłaniu) grafik można dalej poprawiać ręcznie w nagłych sytuacjach: tydzień zostaje PUBLISHED, dostaje `changed_after_publish`, a panel pokazuje „Roześlij poprawiony grafik” (ponowna publikacja, `published_version` + 1). Solver nie nadpisuje opublikowanego grafiku, a status PUBLISHED nie wraca do wcześniejszego (trigger). Sprawdzenie statusu i zapis w jednej transakcji `BEGIN IMMEDIATE`.
+- `build_history(week_start)`: tylko tygodnie PUBLISHED; `prev_sunday_evening` tylko z tygodnia przyległego; weekendy z 2 poprzednich tygodni; kto miał tam jakąkolwiek zmianę → jawny wpis (także 0), kto nie miał → brak wpisu (średnia zespołu).
+- Dane demo tylko na żądanie: `uv run grafik --demo` (8 fikcyjnych osób, 2 opublikowane tygodnie historii ułożone solverem, bieżący tydzień DRAFT). Bez flagi baza startuje pusta.
+
+### 3b. Cykl (`cycle.py`, `tests/test_cycle.py`)
 - Stany tygodnia: `DRAFT → COLLECTING → GENERATED → PUBLISHED`. Przejścia:
   - `start_collecting()`,
   - `submit_preferences()`: jednorazowo, druga próba zwraca błąd,
   - auto-generowanie, gdy odpowiedzą wszyscy,
   - `close_and_generate()`,
   - `edit_assignment()`, które zwraca ostrzeżenia z `rules`,
-  - `publish()`.
-- Budowanie `History` z bazy: `prev_sunday_evening` tylko gdy poprzedni tydzień jest bezpośrednio przyległy; nowy pracownik bez historii nie może zaniżać minimum weekendów (do ustalenia: normalizacja po liczbie tygodni). Uwagi z review etapu 1.
+  - `publish()` oraz ponowne rozesłanie po korekcie (`republish`, gdy `Week.needs_resend`); bot wysyła wtedy poprawiony obrazek z dopiskiem „zmiana w grafiku”.
 - Cykl przed akceptacją sprawdza `SolveResult.usable` (NO_SOLUTION daje pusty grafik, który przechodzi `blocking_violations`). Limit czasu solvera z `.env` (`SOLVER_TIME_LIMIT_S`).
-- Seed z fikcyjnymi pracownikami i jednym historycznym tygodniem.
 - **Testy:** przejścia stanów, jednorazowość preferencji, auto-generowanie, historia trafiająca do solvera. Baza w `tmp_path`.
 
 **Gotowe, gdy:** cały cykl przechodzi w teście bez UI.
