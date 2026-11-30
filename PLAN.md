@@ -93,10 +93,15 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 **Gotowe, gdy:** przechodzę cały tydzień w przeglądarce w trybie symulatora.
 
 ## Etap 5: Obrazek grafiku (~0,5 h)
-**Pliki:** `render.py`
-- Pillow rysuje PNG z tymi samymi danymi i kolorami co panel. Font z polskimi znakami trzymamy w repo.
-- Podgląd PNG w panelu, a w trybie bez tokenu przycisk „Pobierz obrazek”.
-- **Test:** smoke testy (PNG się generuje, wymiary rosną z liczbą osób).
+**Pliki:** `render.py`, `assets/fonts/` (Inter TTF + OFL), `tests/test_render.py`
+- `render_schedule(week_start, employees, schedule, version, corrected, highlight)` → PNG (bajty), szerokość 1280 px (Telegram nie zmniejsza), wysokość zależna od liczby osób; rysowane w 2× i skalowane (ostry tekst).
+- Wygląd jak tabela w panelu: nazwiska po lewej, dni u góry, kafelki 7–15 / 15–23, weekend wyszarzony, linie siatki, kolumna godzin, stopka z legendą i niepełną obsadą. Bez znaczników roboczych („wolę nie”, ostrzeżenia).
+- Decyzje: każdy pracownik dostaje obrazek z **wyróżnionym własnym wierszem**; wysyłka jako **zdjęcie**; po korekcie nagłówek **„Wersja N · poprawiony”** (bez zaznaczania pojedynczych komórek); kolumna godzin zostaje.
+- Dwie wersje: **Telegram** (`telegram_image`: 1280 px, wyróżniony wiersz odbiorcy, bez kolumny godzin) i **pobranie** (`download_image`: cały grafik z godzinami, 2560 px).
+- Założenie: zespół do ~18 osób – zdjęcie mieści się w 1280 px dłuższego boku, więc Telegram go nie zmniejsza; bez dzielenia na części.
+- Na obrazku tylko aktywni (jak w panelu); zmiana obsadzona przez osobę spoza zespołu liczy się jako niepełna obsada.
+- Panel: podgląd wersji Telegram w oknie rozsyłania (`/tydzien/{id}/obrazek.png`) i „Pobierz obrazek” (`?pobierz=1`) na rozesłanym tygodniu.
+- **Testy:** PNG 1280 px, wysokość rośnie z liczbą osób, przypadki brzegowe (0/1/25 osób, długie nazwisko, dwie zmiany jednego dnia), polskie znaki, kolor komórek w wyliczonych miejscach, endpoint PNG.
 
 ## Etap 6: Bot Telegram (~2 h)
 **Pliki:** `bot.py`

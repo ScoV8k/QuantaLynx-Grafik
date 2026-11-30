@@ -141,7 +141,10 @@
   {% elif week.needs_resend %}
     <div class="notice notice--warn">Grafik zmieniono po rozesłaniu. Pracownicy mają jeszcze starą wersję – roześlij poprawkę.</div>
   {% elif week.status.value == 'PUBLISHED' %}
-    <div class="notice notice--ok">Grafik rozesłany (wersja {{ week.published_version }}). W nagłej sytuacji kliknij zmianę, aby ją poprawić.</div>
+    <div class="notice notice--ok row-between wrap">
+      <span>Grafik rozesłany (wersja {{ week.published_version }}). W nagłej sytuacji kliknij zmianę, aby ją poprawić.</span>
+      <a class="btn btn--sm" href="/tydzien/{{ week.id }}/obrazek.png?pobierz=1">Pobierz obrazek</a>
+    </div>
   {% endif %}
 
   <section class="summary" aria-label="Podsumowanie">

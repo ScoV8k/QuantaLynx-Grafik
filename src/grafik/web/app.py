@@ -17,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from grafik import cycle, db
 from grafik.config import Settings
 from grafik.domain import ALL_SLOTS, Availability, Preferences, Shift, Slot, WeekStatus, upcoming_week_start
+from grafik.render import download_image, telegram_image
 from grafik.web import views
 
 HERE = Path(__file__).parent
@@ -113,6 +114,14 @@ def _int(value: object) -> int | None:
         return int(str(value))
     except (TypeError, ValueError):
         return None
+
+
+def image_version(week: db.Week) -> dict:
+    """Wersja na obrazku: rozesłana albo ta, która zaraz zostanie rozesłana."""
+    if week.status is WeekStatus.PUBLISHED and not week.needs_resend:
+        return {"version": max(1, week.published_version), "corrected": week.published_version > 1}
+    nxt = week.published_version + 1
+    return {"version": nxt, "corrected": nxt > 1}
 
 
 def _names(conn: sqlite3.Connection) -> dict[int, str]:
@@ -253,6 +262,25 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         nxt = [v for v in violations if v.message.startswith("Następny tydzień")]
         ok = "Zapisano zmianę" + (f" · uwaga: {nxt[0].message}" if nxt else "")
         return _back(_week_url(week), ok=ok, htmx=_is_htmx(request))
+
+    # ---- obrazek grafiku ----
+
+    @app.get("/tydzien/{week_id}/obrazek.png")
+    def schedule_image(week_id: int, dla: str | None = None, pobierz: str | None = None,
+                       conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None or not db.has_schedule(conn, week_id):
+            return Response(status_code=404)
+        employees, schedule = db.list_employees(conn), db.load_schedule(conn, week_id)
+        headers = {"Cache-Control": "no-store"}
+        if pobierz in ("1", "true"):
+            # cały grafik z godzinami, wyższa rozdzielczość – do pobrania na komputer
+            png = download_image(week.week_start, employees, schedule, **image_version(week))
+            headers["Content-Disposition"] = f'attachment; filename="grafik-{week.week_start.isoformat()}.png"'
+        else:
+            # to, co dostaje pracownik na Telegramie (opcjonalnie z jego wyróżnionym wierszem)
+            png = telegram_image(week.week_start, employees, schedule, **image_version(week), highlight=_int(dla))
+        return Response(png, media_type="image/png", headers=headers)
 
     # ---- rozesłanie (okno) ----
 

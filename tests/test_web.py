@@ -368,3 +368,142 @@ def test_plan_next_week_button_after_publish(demo, db_path):
     for emp_id in ids:
         r = client.post("/symulator", data={"employee": str(emp_id)})
     assert status(db_path, new_week.id) is WeekStatus.GENERATED
+
+
+# --- obrazek grafiku (/tydzien/{id}/obrazek.png) -------------------------------------
+
+
+def _png_size(content: bytes) -> tuple[int, int]:
+    import io
+
+    from PIL import Image
+
+    return Image.open(io.BytesIO(content)).size
+
+
+def test_image_of_unknown_week_is_404(client):
+    assert client.get("/tydzien/9999/obrazek.png").status_code == 404
+
+
+def test_image_of_week_without_schedule_is_404(demo, db_path):
+    client, week_id, _ = demo
+    assert status(db_path, week_id) is WeekStatus.DRAFT
+    assert client.get(f"/tydzien/{week_id}/obrazek.png").status_code == 404
+
+
+def test_image_after_generation_is_png_not_cached(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/obrazek.png")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/png"
+    assert r.headers["cache-control"] == "no-store"
+    assert _png_size(r.content)[0] == 1280
+
+
+def test_image_with_invalid_dla_is_ok(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/obrazek.png", params={"dla": "abc"})
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+
+
+def test_image_with_dla_highlights_person(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    plain = client.get(f"/tydzien/{week_id}/obrazek.png").content
+    own = client.get(f"/tydzien/{week_id}/obrazek.png", params={"dla": str(ids[0])})
+    assert own.status_code == 200 and own.content != plain
+
+
+def test_image_download_sets_attachment_filename(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/obrazek.png", params={"pobierz": "1"})
+    disposition = r.headers.get("content-disposition", "")
+    assert disposition.startswith("attachment")
+    assert f'filename="grafik-{PLANNED.isoformat()}.png"' in disposition
+
+
+def test_image_without_pobierz_has_no_content_disposition(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/obrazek.png")
+    assert "content-disposition" not in r.headers
+
+
+def test_image_with_pobierz_zero_is_not_attachment(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    r = client.get(f"/tydzien/{week_id}/obrazek.png", params={"pobierz": "0"})
+    assert "attachment" not in r.headers.get("content-disposition", "")
+
+
+# --- image_version: numer wersji na obrazku == numer z publikacji -------------------
+
+
+def _generated_week(conn) -> db.Week:
+    """Tydzień PLANNED w GENERATED z pełnym grafikiem rotacyjnym (bez naruszeń blokujących)."""
+    from conftest import add_db_employees, make_rotation_schedule
+
+    staff = add_db_employees(conn, 7)
+    week = db.get_or_create_week(conn, PLANNED)
+    db.save_schedule(conn, week.id, make_rotation_schedule([e.id for e in staff]))
+    db.set_week_status(conn, week.id, WeekStatus.GENERATED, solver_status="OPTIMAL")
+    return db.get_week_by_id(conn, week.id)
+
+
+def _touch_monday_morning(conn, week_id: int) -> None:
+    from grafik import cycle
+    from grafik.domain import Shift, Slot
+
+    slot = Slot(0, Shift.MORNING)
+    cycle.edit_slot(conn, week_id, slot, list(db.load_schedule(conn, week_id).employees_on(slot)))
+
+
+def test_image_version_of_generated_week(conn):
+    from grafik.web.app import image_version
+
+    week = _generated_week(conn)
+    assert week.published_version == 0
+    assert image_version(week) == {"version": 1, "corrected": False}
+
+
+def test_image_version_of_published_week(conn):
+    from grafik import cycle
+    from grafik.web.app import image_version
+
+    week = _generated_week(conn)
+    cycle.publish(conn, week.id)
+    week = db.get_week_by_id(conn, week.id)
+    assert week.published_version == 1 and not week.needs_resend
+    assert image_version(week) == {"version": 1, "corrected": False}
+
+
+def test_image_version_of_corrected_week_awaiting_resend(conn):
+    from grafik import cycle
+    from grafik.web.app import image_version
+
+    week = _generated_week(conn)
+    cycle.publish(conn, week.id)
+    _touch_monday_morning(conn, week.id)
+    week = db.get_week_by_id(conn, week.id)
+    assert week.needs_resend
+    assert image_version(week) == {"version": 2, "corrected": True}
+
+
+def test_image_version_before_first_publish_matches_published_version(conn):
+    from grafik import cycle
+    from grafik.web.app import image_version
+
+    week = _generated_week(conn)
+    expected = image_version(week)["version"]
+    out = cycle.publish(conn, week.id)
+    assert out.published and out.version == expected
+
+
+def test_image_version_before_correction_matches_published_version(conn):
+    from grafik import cycle
+    from grafik.web.app import image_version
+
+    week = _generated_week(conn)
+    cycle.publish(conn, week.id)
+    _touch_monday_morning(conn, week.id)
+    expected = image_version(db.get_week_by_id(conn, week.id))
+    out = cycle.publish(conn, week.id)
+    assert out.published and out.is_correction
+    assert out.version == expected["version"] and expected["corrected"]

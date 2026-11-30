@@ -7,15 +7,10 @@
     </div>
 
     {% if sched %}
-    <div class="mini" aria-label="Podgląd grafiku">
-      <div class="mini__row mini__row--head"><span></span>{% for d in days %}<span>{{ d.short }}</span>{% endfor %}</div>
-      {% for r in sched.rows %}
-        <div class="mini__row">
-          <span class="mini__name">{{ r.employee.name }}</span>
-          {% for day_cells in r.cells %}<i class="mini__cell mini__cell--{{ 'bad' if day_cells|length > 1 else (day_cells[0].kind if day_cells else 'off') }}"></i>{% endfor %}
-        </div>
-      {% endfor %}
-    </div>
+    <a class="preview" href="/tydzien/{{ week.id }}/obrazek.png" target="_blank" rel="noopener">
+      <img src="/tydzien/{{ week.id }}/obrazek.png?v={{ week.schedule_revision }}" alt="Podgląd obrazka z grafikiem, który dostaną pracownicy">
+    </a>
+    <p class="muted small preview__note">Każdy dostanie ten obrazek z wyróżnionym własnym wierszem.</p>
     {% endif %}
 
     <div class="modal__body stack-s">
