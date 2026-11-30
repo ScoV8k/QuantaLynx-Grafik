@@ -1,0 +1,101 @@
+"""Model domeny grafiku. Czyste dane, bez I/O i bez logiki reguł."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+DAYS_IN_WEEK = 7
+DAY_NAMES = ("Pon", "Wt", "Śr", "Czw", "Pt", "Sob", "Nd")
+WEEKEND_DAYS = (5, 6)  # sobota, niedziela
+SHIFT_HOURS = 8
+STAFF_PER_SHIFT = 2
+DEFAULT_WEEKLY_HOURS_LIMIT = 40
+WEEKEND_HISTORY_WEEKS = 2
+
+
+class Shift(Enum):
+    MORNING = "7-15"
+    EVENING = "15-23"
+
+
+class Availability(Enum):
+    CAN = "mogę"
+    PREFER_NOT = "wolę nie"
+    CANNOT = "nie mogę"
+
+
+@dataclass(frozen=True)
+class Slot:
+    day: int  # 0 = poniedziałek ... 6 = niedziela
+    shift: Shift
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.day < DAYS_IN_WEEK:
+            raise ValueError(f"Nieprawidłowy dzień: {self.day}")
+
+    @property
+    def is_weekend(self) -> bool:
+        return self.day in WEEKEND_DAYS
+
+    def label(self) -> str:
+        return f"{DAY_NAMES[self.day]} {self.shift.value}"
+
+
+ALL_SLOTS: tuple[Slot, ...] = tuple(
+    Slot(day, shift) for day in range(DAYS_IN_WEEK) for shift in Shift
+)
+
+
+@dataclass(frozen=True)
+class Employee:
+    id: int
+    name: str
+    weekly_hours_limit: int = DEFAULT_WEEKLY_HOURS_LIMIT
+
+
+@dataclass
+class Preferences:
+    """Preferencje jednej osoby na tydzień. Brak wpisu w siatce oznacza CAN."""
+
+    employee_id: int
+    grid: dict[Slot, Availability] = field(default_factory=dict)
+    note: str = ""
+    responded: bool = True
+
+    def availability(self, slot: Slot) -> Availability:
+        return self.grid.get(slot, Availability.CAN)
+
+    @classmethod
+    def no_response(cls, employee_id: int) -> Preferences:
+        """Kto nie odpowiedział, jest traktowany jako dostępny."""
+        return cls(employee_id=employee_id, responded=False)
+
+
+@dataclass(frozen=True)
+class History:
+    """Skrót poprzednich tygodni potrzebny regułom przełomu tygodnia i weekendów."""
+
+    # pracownicy, którzy mieli zmianę 15-23 w ostatnią niedzielę poprzedniego tygodnia
+    prev_sunday_evening: frozenset[int] = frozenset()
+    # liczba zmian weekendowych w ostatnich WEEKEND_HISTORY_WEEKS tygodniach
+    weekend_shift_counts: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
+class Schedule:
+    assignments: dict[Slot, list[int]] = field(default_factory=dict)
+    empty_reasons: dict[Slot, str] = field(default_factory=dict)  # powód niedoboru obsady
+
+    def employees_on(self, slot: Slot) -> list[int]:
+        return self.assignments.get(slot, [])
+
+    def slots_of(self, employee_id: int) -> list[Slot]:
+        """Sloty danej osoby w kolejności tygodnia."""
+        return [s for s in ALL_SLOTS if employee_id in self.assignments.get(s, ())]
+
+    def hours_of(self, employee_id: int) -> int:
+        return len(self.slots_of(employee_id)) * SHIFT_HOURS
+
+    def weekend_shifts_of(self, employee_id: int) -> int:
+        return sum(1 for s in self.slots_of(employee_id) if s.is_weekend)
