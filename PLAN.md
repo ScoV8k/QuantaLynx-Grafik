@@ -61,16 +61,20 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 - `build_history(week_start)`: tylko tygodnie PUBLISHED; `prev_sunday_evening` tylko z tygodnia przyległego; weekendy z 2 poprzednich tygodni; kto miał tam jakąkolwiek zmianę → jawny wpis (także 0), kto nie miał → brak wpisu (średnia zespołu).
 - Dane demo tylko na żądanie: `uv run grafik --demo` (8 fikcyjnych osób, 2 opublikowane tygodnie historii ułożone solverem, bieżący tydzień DRAFT). Bez flagi baza startuje pusta.
 
-### 3b. Cykl (`cycle.py`, `tests/test_cycle.py`)
-- Stany tygodnia: `DRAFT → COLLECTING → GENERATED → PUBLISHED`. Przejścia:
-  - `start_collecting()`,
-  - `submit_preferences()`: jednorazowo, druga próba zwraca błąd,
-  - auto-generowanie, gdy odpowiedzą wszyscy,
-  - `close_and_generate()`,
-  - `edit_assignment()`, które zwraca ostrzeżenia z `rules`,
-  - `publish()` oraz ponowne rozesłanie po korekcie (`republish`, gdy `Week.needs_resend`); bot wysyła wtedy poprawiony obrazek z dopiskiem „zmiana w grafiku”.
-- Cykl przed akceptacją sprawdza `SolveResult.usable` (NO_SOLUTION daje pusty grafik, który przechodzi `blocking_violations`). Limit czasu solvera z `.env` (`SOLVER_TIME_LIMIT_S`).
-- **Testy:** przejścia stanów, jednorazowość preferencji, auto-generowanie, historia trafiająca do solvera. Baza w `tmp_path`.
+### 3b. Cykl (`cycle.py`, `config.py`, `tests/test_cycle.py`)
+- Cykl jest jedynym miejscem reguł procesu; nie wysyła wiadomości, tylko zwraca komu wysłać (panel/bot wysyłają).
+- Przejścia:
+  - `start_collecting` (DRAFT → COLLECTING, zwraca odbiorców siatki),
+  - `submit_preferences` (tylko COLLECTING, jednorazowo, tylko aktywni; gdy odpowiedzą wszyscy aktywni → automatyczne generowanie),
+  - `close_and_generate` (COLLECTING → GENERATED mimo braków),
+  - `regenerate` (GENERATED, wymaga potwierdzenia, nadpisuje ręczne poprawki),
+  - `edit_slot` (GENERATED/PUBLISHED, nie dla minionych tygodni; zwraca ostrzeżenia z `rules`),
+  - `publish` (GENERATED lub PUBLISHED z `needs_resend`; przy naruszeniach blokujących wymaga potwierdzenia; zwraca odbiorców i wersję).
+- Generowanie: blokada, gdy poprzedni tydzień istnieje, nie jest PUBLISHED i jeszcze trwa (nie minął). Miniony nieopublikowany tydzień jest zablokowany na stałe (nie da się go już opublikować), liczy się jak pusty (brak historii) i NIE blokuje kolejnego tygodnia; solver poza transakcją; `usable=False` → nic nie zapisujemy, tydzień zostaje w COLLECTING; zapis grafiku + zmiana statusu atomowo i tylko jeśli stan się nie zmienił (dwie jednoczesne ostatnie odpowiedzi nie generują dwa razy).
+- Brak ponownego otwierania zbierania (spóźnione osoby = ręczna poprawka).
+- `week_overview`: status, wersja, kto odpowiedział, uwagi, grafik, naruszenia, godziny i weekendy, dostępne akcje.
+- `config.py`: `Settings` z `.env` (`DATABASE_PATH`, `SOLVER_TIME_LIMIT_S`, `TELEGRAM_BOT_TOKEN`).
+- **Testy:** tabela przejść, preferencje, auto-generowanie (także podwójne), poprzedni tydzień, solver bez rozwiązania, edycja i publikacja z potwierdzeniem, scenariusz end-to-end przez dwa tygodnie.
 
 **Gotowe, gdy:** cały cykl przechodzi w teście bez UI.
 
@@ -81,6 +85,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
   - **Tydzień:** status cyklu, kto odpowiedział, przyciski „Rozpocznij zbieranie” i „Zamknij zbieranie i generuj grafik”.
   - **Symulator:** siatka 7×2 za każdego pracownika, działa bez Telegrama.
   - **Grafik:** tabela z nazwiskami po lewej i dniami u góry, kolory według preferencji, puste zmiany z powodem, znacznik „brak odpowiedzi”, edycja komórki przez HTMX z ostrzeżeniami, sumy godzin, przycisk „Roześlij grafik”.
+  - Przed publikacją panel wyraźnie wylicza wszystkie niedoobsadzone zmiany (także te z powodem „ręczna zmiana menadżerki”), żeby przypadkowe usunięcie osoby nie przeszło niezauważone. Edycja Nd 15-23 pokazuje też ostrzeżenia z następnego tygodnia.
 - `main.py`: `uv run grafik` uruchamia uvicorn i bota w tle, jeśli jest token.
 - **Testy:** smoke testy przez `TestClient` (strony się renderują, pełny cykl przez HTTP).
 
@@ -98,6 +103,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 - Rozpoczęcie zbierania wysyła powiązanym osobom siatkę inline 7×2. Każde kliknięcie przełącza MOGĘ → WOLĘ_NIE → NIE_MOGĘ, a wiadomość jest edytowana na bieżąco. Dalej pole uwagi i „Wyślij”. Po wysłaniu edycja jest zablokowana.
 - „Roześlij grafik” wysyła każdemu PNG przez `send_photo`.
 - Bot korzysta wyłącznie z `cycle.py`, bez własnej logiki.
+- Funkcje cyklu są synchroniczne (solver do `SOLVER_TIME_LIMIT_S`): bot woła je przez `asyncio.to_thread`, każde wywołanie z własnym połączeniem do bazy.
 - **Testy:** budowanie klawiatury i parsowanie `callback_data` jako czyste funkcje. Bez prawdziwego API.
 
 ## Etap 7: Domknięcie (~1 h)

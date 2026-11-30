@@ -33,7 +33,7 @@ from grafik.domain import (
     WeekStatus,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS employees (
@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS weeks (
     published_at            TEXT,
     solver_status           TEXT,
     published_version       INTEGER NOT NULL DEFAULT 0,   -- ile razy grafik rozesłano
+    schedule_revision       INTEGER NOT NULL DEFAULT 0,   -- rośnie przy każdej zmianie grafiku
     changed_after_publish   INTEGER NOT NULL DEFAULT 0 CHECK (changed_after_publish IN (0, 1))
 );
 
@@ -126,6 +127,10 @@ class ScheduleLocked(Exception):
     ręczne poprawki set_slot), a tygodni, które już minęły, nie wolno zmieniać wcale."""
 
 
+class StateChanged(Exception):
+    """Stan tygodnia jest inny niż oczekiwany (np. zmienił się w międzyczasie)."""
+
+
 class InvalidStatusChange(ValueError):
     """Opublikowany tydzień nie może wrócić do wcześniejszego statusu."""
 
@@ -138,6 +143,7 @@ class Week:
     solver_status: str | None = None
     published_version: int = 0
     changed_after_publish: bool = False
+    schedule_revision: int = 0
 
     @property
     def needs_resend(self) -> bool:
@@ -172,9 +178,12 @@ def connect(path: str | Path, timeout: float = 5.0) -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """Idempotentne: tworzy brakujące tabele i ustawia wersję schematu."""
+    """Idempotentne: tworzy brakujące tabele, migruje starsze schematy i ustawia wersję."""
     with conn:
         conn.executescript(SCHEMA)
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(weeks)")}
+        if "schedule_revision" not in columns:  # migracja v1 -> v2
+            conn.execute("ALTER TABLE weeks ADD COLUMN schedule_revision INTEGER NOT NULL DEFAULT 0")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -255,6 +264,11 @@ def deactivate_employee(conn: sqlite3.Connection, employee_id: int) -> None:
 def list_employees(conn: sqlite3.Connection, active_only: bool = True) -> list[Employee]:
     sql = "SELECT * FROM employees" + (" WHERE active = 1" if active_only else "") + " ORDER BY name, id"
     return [_employee(r) for r in conn.execute(sql)]
+
+
+def is_active(conn: sqlite3.Connection, employee_id: int) -> bool:
+    row = conn.execute("SELECT active FROM employees WHERE id = ?", (employee_id,)).fetchone()
+    return bool(row and row["active"])
 
 
 def get_employee(conn: sqlite3.Connection, employee_id: int) -> Employee | None:
@@ -343,6 +357,7 @@ def _week(row: sqlite3.Row) -> Week:
         solver_status=row["solver_status"],
         published_version=row["published_version"],
         changed_after_publish=bool(row["changed_after_publish"]),
+        schedule_revision=row["schedule_revision"],
     )
 
 
@@ -373,37 +388,80 @@ _STATUS_TIMESTAMP = {
 }
 
 
-def set_week_status(conn: sqlite3.Connection, week_id: int, status: WeekStatus,
-                    solver_status: str | None = None) -> None:
-    """Zmienia status. PUBLISHED -> PUBLISHED to ponowne rozesłanie poprawionego grafiku."""
+def _apply_status(conn: sqlite3.Connection, week_id: int, status: WeekStatus, solver_status: str | None) -> None:
+    """Zmiana statusu wewnątrz otwartej transakcji."""
+    conn.execute("UPDATE weeks SET status = ? WHERE id = ?", (status.value, week_id))
+    if status in _STATUS_TIMESTAMP:
+        conn.execute(f"UPDATE weeks SET {_STATUS_TIMESTAMP[status]} = ? WHERE id = ?", (_now(), week_id))
+    if status is WeekStatus.PUBLISHED:
+        conn.execute(
+            "UPDATE weeks SET published_version = published_version + 1, changed_after_publish = 0 WHERE id = ?",
+            (week_id,),
+        )
+    if solver_status is not None:
+        conn.execute("UPDATE weeks SET solver_status = ? WHERE id = ?", (solver_status, week_id))
+
+
+@contextmanager
+def _status_errors() -> Iterator[None]:
     try:
-        with _write_tx(conn):
-            conn.execute("UPDATE weeks SET status = ? WHERE id = ?", (status.value, week_id))
-            if status in _STATUS_TIMESTAMP:
-                conn.execute(f"UPDATE weeks SET {_STATUS_TIMESTAMP[status]} = ? WHERE id = ?", (_now(), week_id))
-            if status is WeekStatus.PUBLISHED:
-                conn.execute(
-                    "UPDATE weeks SET published_version = published_version + 1, changed_after_publish = 0"
-                    " WHERE id = ?",
-                    (week_id,),
-                )
-            if solver_status is not None:
-                conn.execute("UPDATE weeks SET solver_status = ? WHERE id = ?", (solver_status, week_id))
+        yield
     except sqlite3.IntegrityError as exc:
         if exc.sqlite_errorname == "SQLITE_CONSTRAINT_TRIGGER":
             raise InvalidStatusChange(str(exc)) from exc
         raise
 
 
+def set_week_status(conn: sqlite3.Connection, week_id: int, status: WeekStatus,
+                    solver_status: str | None = None) -> None:
+    """Zmienia status bez warunków. PUBLISHED -> PUBLISHED to ponowne rozesłanie poprawionego grafiku.
+    Cykl używa `transition`, które sprawdza stan wyjściowy."""
+    with _status_errors(), _write_tx(conn):
+        _apply_status(conn, week_id, status, solver_status)
+
+
+def transition(conn: sqlite3.Connection, week_id: int, allowed_from: set[WeekStatus], to: WeekStatus,
+               solver_status: str | None = None, expected_revision: int | None = None) -> bool:
+    """Atomowe "sprawdź i zmień": zmienia status tylko, gdy obecny należy do `allowed_from`.
+
+    - `expected_revision`: grafik nie mógł się zmienić od chwili, gdy go sprawdzano
+      (np. publikacja po sprawdzeniu naruszeń),
+    - PUBLISHED -> PUBLISHED (ponowne rozesłanie) tylko, gdy są nierozesłane zmiany.
+
+    Zwraca False, gdy stan był inny (np. ktoś zdążył wcześniej), zamiast zgłaszać wyjątek.
+    """
+    with _status_errors(), _write_tx(conn):
+        row = conn.execute("SELECT status, schedule_revision, changed_after_publish FROM weeks WHERE id = ?",
+                           (week_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Nie ma tygodnia o id {week_id}")
+        status = WeekStatus(row["status"])
+        if status not in allowed_from:
+            return False
+        if expected_revision is not None and row["schedule_revision"] != expected_revision:
+            return False
+        if status is WeekStatus.PUBLISHED and to is WeekStatus.PUBLISHED and not row["changed_after_publish"]:
+            return False
+        _apply_status(conn, week_id, to, solver_status)
+        return True
+
+
 # --- preferencje -----------------------------------------------------------------
 
 
-def save_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preferences) -> None:
-    """Zapisuje odpowiedź pracownika. Druga próba dla tego samego tygodnia = wyjątek."""
+def save_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preferences,
+                     require_status: WeekStatus | None = None, today: date | None = None) -> None:
+    """Zapisuje odpowiedź pracownika. Druga próba dla tego samego tygodnia = wyjątek.
+
+    `require_status` (cykl podaje COLLECTING) jest sprawdzany w tej samej transakcji co zapis,
+    razem z tym, czy tydzień nie minął: odpowiedź nie trafi do już zamkniętego tygodnia.
+    """
     if not prefs.responded:
         raise ValueError("Brak odpowiedzi nie jest zapisywany: osoba bez wiersza = brak odpowiedzi")
     try:
-        with conn:
+        with _write_tx(conn):
+            if require_status is not None and _status_in_tx(conn, week_id, today) is not require_status:
+                raise StateChanged(f"Tydzień nie jest w stanie {require_status.value}")
             conn.execute(
                 "INSERT INTO preferences (week_id, employee_id, note, submitted_at) VALUES (?, ?, ?, ?)",
                 (week_id, prefs.employee_id, prefs.note, _now()),
@@ -459,17 +517,63 @@ def save_schedule(conn: sqlite3.Connection, week_id: int, schedule: Schedule, so
     with _write_tx(conn):
         if _status_in_tx(conn, week_id, today) is WeekStatus.PUBLISHED:
             raise ScheduleLocked(week_id)
-        conn.execute("DELETE FROM assignments WHERE week_id = ?", (week_id,))
-        conn.execute("DELETE FROM empty_shifts WHERE week_id = ?", (week_id,))
-        conn.executemany(
-            "INSERT INTO assignments (week_id, day, shift, employee_id, source) VALUES (?, ?, ?, ?, ?)",
-            [(week_id, s.day, s.shift.name, emp_id, source)
-             for s, ids in schedule.assignments.items() for emp_id in ids],
-        )
-        conn.executemany(
-            "INSERT INTO empty_shifts (week_id, day, shift, reason) VALUES (?, ?, ?, ?)",
-            [(week_id, s.day, s.shift.name, reason) for s, reason in schedule.empty_reasons.items()],
-        )
+        _replace_schedule(conn, week_id, schedule, source)
+
+
+@dataclass(frozen=True)
+class InputSnapshot:
+    """Dane wejściowe solvera, które mogą się zmienić w trakcie liczenia."""
+
+    responded: frozenset[int]
+    active: frozenset[int]
+
+
+def input_snapshot(conn: sqlite3.Connection, week_id: int) -> InputSnapshot:
+    responded = conn.execute("SELECT employee_id FROM preferences WHERE week_id = ?", (week_id,))
+    active = conn.execute("SELECT id FROM employees WHERE active = 1")
+    return InputSnapshot(frozenset(r[0] for r in responded), frozenset(r[0] for r in active))
+
+
+GENERATED_SAVED = "saved"
+GENERATED_STATE_CHANGED = "state_changed"
+GENERATED_INPUT_CHANGED = "input_changed"
+
+
+def save_generated_schedule(conn: sqlite3.Connection, week_id: int, schedule: Schedule,
+                            expected: set[WeekStatus], solver_status: str, snapshot: InputSnapshot | None = None,
+                            today: date | None = None) -> str:
+    """Zapis grafiku z solvera i przejście do GENERATED w jednej transakcji.
+
+    Zapisuje tylko, gdy tydzień nadal jest w stanie `expected` (np. dwie ostatnie odpowiedzi
+    przyszły naraz i ktoś wygenerował wcześniej -> GENERATED_STATE_CHANGED) i gdy dane wejściowe
+    są takie jak w `snapshot` (ktoś odpowiedział w trakcie liczenia -> GENERATED_INPUT_CHANGED,
+    trzeba policzyć jeszcze raz). Inaczej niczego nie zapisuje.
+    """
+    for slot, ids in schedule.assignments.items():
+        _ensure_no_duplicates(slot, ids)
+    with _status_errors(), _write_tx(conn):
+        status = _status_in_tx(conn, week_id, today)
+        if status not in expected or status is WeekStatus.PUBLISHED:
+            return GENERATED_STATE_CHANGED
+        if snapshot is not None and input_snapshot(conn, week_id) != snapshot:
+            return GENERATED_INPUT_CHANGED
+        _replace_schedule(conn, week_id, schedule, "solver")
+        _apply_status(conn, week_id, WeekStatus.GENERATED, solver_status)
+        return GENERATED_SAVED
+
+
+def _replace_schedule(conn: sqlite3.Connection, week_id: int, schedule: Schedule, source: str) -> None:
+    conn.execute("UPDATE weeks SET schedule_revision = schedule_revision + 1 WHERE id = ?", (week_id,))
+    conn.execute("DELETE FROM assignments WHERE week_id = ?", (week_id,))
+    conn.execute("DELETE FROM empty_shifts WHERE week_id = ?", (week_id,))
+    conn.executemany(
+        "INSERT INTO assignments (week_id, day, shift, employee_id, source) VALUES (?, ?, ?, ?, ?)",
+        [(week_id, s.day, s.shift.name, emp_id, source) for s, ids in schedule.assignments.items() for emp_id in ids],
+    )
+    conn.executemany(
+        "INSERT INTO empty_shifts (week_id, day, shift, reason) VALUES (?, ?, ?, ?)",
+        [(week_id, s.day, s.shift.name, reason) for s, reason in schedule.empty_reasons.items()],
+    )
 
 
 def set_slot(conn: sqlite3.Connection, week_id: int, slot: Slot, employee_ids: list[int],
@@ -495,6 +599,7 @@ def set_slot(conn: sqlite3.Connection, week_id: int, slot: Slot, employee_ids: l
         if reason:
             conn.execute("INSERT INTO empty_shifts (week_id, day, shift, reason) VALUES (?, ?, ?, ?)",
                          (week_id, slot.day, slot.shift.name, reason))
+        conn.execute("UPDATE weeks SET schedule_revision = schedule_revision + 1 WHERE id = ?", (week_id,))
         if status is WeekStatus.PUBLISHED:
             conn.execute("UPDATE weeks SET changed_after_publish = 1 WHERE id = ?", (week_id,))
 

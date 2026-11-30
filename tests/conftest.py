@@ -129,6 +129,21 @@ def add_db_employees(conn, count: int = 7, limits: dict[int, int] | None = None)
     return out
 
 
+def link_telegram(conn, employee_id: int, chat_id: int) -> None:
+    """Powiązuje pracownika z kontem Telegram (prośba + potwierdzenie). user_id = chat_id."""
+    from grafik import db
+
+    request_id = db.create_link_request(conn, chat_id, chat_id, None, employee_id)
+    db.confirm_link(conn, request_id)
+
+
+def cannot_everywhere(employee_id: int) -> Preferences:
+    """Odpowiedź „nie mogę” na każdej zmianie tygodnia."""
+    from grafik.domain import ALL_SLOTS, Availability
+
+    return make_preferences(employee_id, [(s, Availability.CANNOT) for s in ALL_SLOTS])
+
+
 def make_schedule(entries: dict[Slot, list[int]] | None = None,
                   empty_reasons: dict[Slot, str] | None = None) -> Schedule:
     """Grafik z podanych slotów; pozostałe sloty puste (bez powodu)."""
