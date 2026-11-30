@@ -99,6 +99,14 @@ CREATE TABLE IF NOT EXISTS preference_cells (
     FOREIGN KEY (week_id, employee_id) REFERENCES preferences(week_id, employee_id) ON DELETE CASCADE
 );
 
+-- uwaga wpisana w bocie przed wysłaniem preferencji (przetrwa restart; znika po wysłaniu)
+CREATE TABLE IF NOT EXISTS note_drafts (
+    week_id       INTEGER NOT NULL REFERENCES weeks(id),
+    employee_id   INTEGER NOT NULL REFERENCES employees(id),
+    note          TEXT NOT NULL,
+    PRIMARY KEY (week_id, employee_id)
+);
+
 CREATE TABLE IF NOT EXISTS assignments (
     week_id       INTEGER NOT NULL REFERENCES weeks(id),
     day           INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
@@ -312,8 +320,8 @@ def pending_link_requests(conn: sqlite3.Connection) -> list[LinkRequest]:
     ]
 
 
-def confirm_link(conn: sqlite3.Connection, request_id: int) -> None:
-    """Menadżerka potwierdza: konto Telegram zostaje przypisane do pracownika.
+def confirm_link(conn: sqlite3.Connection, request_id: int) -> int:
+    """Menadżerka potwierdza: konto Telegram zostaje przypisane do pracownika. Zwraca jego id.
 
     Ewentualne wcześniejsze powiązanie tego konta z inną osobą jest zdejmowane, a inne
     oczekujące prośby o tego samego pracownika są odrzucane.
@@ -331,6 +339,7 @@ def confirm_link(conn: sqlite3.Connection, request_id: int) -> None:
         conn.execute("UPDATE link_requests SET status = 'confirmed' WHERE id = ?", (request_id,))
         conn.execute("UPDATE link_requests SET status = 'rejected' WHERE status = 'pending' AND employee_id = ?",
                      (req["employee_id"],))
+    return req["employee_id"]
 
 
 def reject_link(conn: sqlite3.Connection, request_id: int) -> bool:
@@ -339,6 +348,11 @@ def reject_link(conn: sqlite3.Connection, request_id: int) -> bool:
         cur = conn.execute("UPDATE link_requests SET status = 'rejected' WHERE id = ? AND status = 'pending'",
                            (request_id,))
     return cur.rowcount == 1
+
+
+def pending_link_for(conn: sqlite3.Connection, telegram_user_id: int) -> LinkRequest | None:
+    """Oczekująca prośba tego konta Telegram (najwyżej jedna)."""
+    return next((r for r in pending_link_requests(conn) if r.telegram_user_id == telegram_user_id), None)
 
 
 def employee_by_telegram(conn: sqlite3.Connection, telegram_user_id: int) -> Employee | None:
@@ -494,6 +508,8 @@ def save_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preferences,
                 "INSERT INTO preference_cells (week_id, employee_id, day, shift, availability) VALUES (?, ?, ?, ?, ?)",
                 [(week_id, prefs.employee_id, s.day, s.shift.name, prefs.availability(s).name) for s in ALL_SLOTS],
             )
+            # szkic uwagi z bota jest już niepotrzebny (w tej samej transakcji co zapis)
+            conn.execute("DELETE FROM note_drafts WHERE week_id = ? AND employee_id = ?", (week_id, prefs.employee_id))
     except sqlite3.IntegrityError as exc:
         if exc.sqlite_errorname == "SQLITE_CONSTRAINT_PRIMARYKEY":
             raise PreferencesAlreadySubmitted(prefs.employee_id) from exc
@@ -508,6 +524,24 @@ def load_preferences(conn: sqlite3.Connection, week_id: int) -> dict[int, Prefer
     for r in conn.execute("SELECT * FROM preference_cells WHERE week_id = ?", (week_id,)):
         out[r["employee_id"]].grid[Slot(r["day"], Shift[r["shift"]])] = Availability[r["availability"]]
     return out
+
+
+def save_note_draft(conn: sqlite3.Connection, week_id: int, employee_id: int, note: str) -> None:
+    with conn:
+        conn.execute("INSERT INTO note_drafts (week_id, employee_id, note) VALUES (?, ?, ?)"
+                     " ON CONFLICT (week_id, employee_id) DO UPDATE SET note = excluded.note",
+                     (week_id, employee_id, note))
+
+
+def note_draft(conn: sqlite3.Connection, week_id: int, employee_id: int) -> str:
+    row = conn.execute("SELECT note FROM note_drafts WHERE week_id = ? AND employee_id = ?",
+                       (week_id, employee_id)).fetchone()
+    return row["note"] if row else ""
+
+
+def delete_note_draft(conn: sqlite3.Connection, week_id: int, employee_id: int) -> None:
+    with conn:
+        conn.execute("DELETE FROM note_drafts WHERE week_id = ? AND employee_id = ?", (week_id, employee_id))
 
 
 # --- grafik ----------------------------------------------------------------------

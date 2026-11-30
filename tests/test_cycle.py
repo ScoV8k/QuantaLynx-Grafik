@@ -770,3 +770,320 @@ def test_next_week_can_be_generated_with_history_of_published_week(conn, week, i
     sunday_evening = db.load_schedule(conn, week.id).employees_on(Slot(6, Shift.EVENING))
     monday_morning = db.load_schedule(conn, nxt.id).employees_on(MON_M)
     assert not set(sunday_evening) & set(monday_morning)
+
+
+# =============================================================================
+# C. Etap 6: bot Telegram (zbieranie przez bota, uwagi, przypomnienia, /grafik)
+# =============================================================================
+
+NOTE_MAX = 200
+
+
+# --- submission_blocker ----------------------------------------------------------
+
+
+def test_submission_blocker_none_when_collecting_and_not_answered(conn, week, ids):
+    to_collecting(conn, week.id)
+    assert cycle.submission_blocker(conn, week.id, ids[0]) is None
+
+
+def test_submission_blocker_unknown_week(conn, week, ids):
+    assert cycle.submission_blocker(conn, 9999, ids[0]) == "Nie ma takiego tygodnia"
+
+
+@pytest.mark.parametrize("state", ["DRAFT", "GENERATED", "PUBLISHED"])
+def test_submission_blocker_when_not_collecting(conn, week, ids, state):
+    STATE_BUILDERS[state](conn, week.id)
+    assert cycle.submission_blocker(conn, week.id, ids[0]) == "Zbieranie preferencji jest zamknięte"
+
+
+def test_submission_blocker_for_past_week(conn, week, ids):
+    to_collecting(conn, week.id)
+    after = WEEK + timedelta(days=7)
+    assert cycle.submission_blocker(conn, week.id, ids[0], today=after) == "Zbieranie preferencji jest zamknięte"
+
+
+def test_submission_blocker_inactive_employee(conn, week, ids):
+    to_collecting(conn, week.id)
+    db.deactivate_employee(conn, ids[0])
+    assert cycle.submission_blocker(conn, week.id, ids[0]) == "Nieznany lub nieaktywny pracownik"
+
+
+def test_submission_blocker_unknown_employee(conn, week):
+    to_collecting(conn, week.id)
+    assert cycle.submission_blocker(conn, week.id, 999) == "Nieznany lub nieaktywny pracownik"
+
+
+def test_submission_blocker_already_submitted(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS)
+    assert "już wysłane" in cycle.submission_blocker(conn, week.id, ids[0])
+    assert cycle.submission_blocker(conn, week.id, ids[1]) is None
+
+
+# --- open_week_for ---------------------------------------------------------------
+
+
+def test_open_week_for_returns_collecting_week(conn, week, ids):
+    to_collecting(conn, week.id)
+    assert cycle.open_week_for(conn, ids[0]).id == week.id
+
+
+def test_open_week_for_none_when_draft(conn, week, ids):
+    assert cycle.open_week_for(conn, ids[0]) is None
+
+
+def test_open_week_for_none_after_submission(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS)
+    assert cycle.open_week_for(conn, ids[0]) is None
+    assert cycle.open_week_for(conn, ids[1]).id == week.id
+
+
+def test_open_week_for_none_for_inactive_employee(conn, week, ids):
+    to_collecting(conn, week.id)
+    db.deactivate_employee(conn, ids[0])
+    assert cycle.open_week_for(conn, ids[0]) is None
+
+
+def test_open_week_for_none_after_week_passed(conn, week, ids):
+    to_collecting(conn, week.id)
+    assert cycle.open_week_for(conn, ids[0], today=WEEK + timedelta(days=7)) is None
+
+
+# --- save_note_draft ------------------------------------------------------------
+
+
+def test_save_note_draft_normalizes_whitespace(conn, week, ids):
+    to_collecting(conn, week.id)
+    saved = cycle.save_note_draft(conn, week.id, ids[0], "  w  środę\n\tmogę   od 16  ")
+    assert saved == "w środę mogę od 16"
+    assert db.note_draft(conn, week.id, ids[0]) == "w środę mogę od 16"
+
+
+def test_save_note_draft_accepts_exactly_200_chars(conn, week, ids):
+    to_collecting(conn, week.id)
+    assert cycle.save_note_draft(conn, week.id, ids[0], "a" * NOTE_MAX) == "a" * NOTE_MAX
+
+
+def test_save_note_draft_rejects_201_chars_and_keeps_previous(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.save_note_draft(conn, week.id, ids[0], "pierwsza")
+    with pytest.raises(CycleError, match="200"):
+        cycle.save_note_draft(conn, week.id, ids[0], "a" * (NOTE_MAX + 1))
+    assert db.note_draft(conn, week.id, ids[0]) == "pierwsza"
+
+
+def test_save_note_draft_length_counted_after_normalization(conn, week, ids):
+    to_collecting(conn, week.id)
+    note = "a " * 100 + "     "  # 205 znaków surowo, 199 po normalizacji
+    assert len(cycle.save_note_draft(conn, week.id, ids[0], note)) == 199
+
+
+def test_save_note_draft_after_submission_raises(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS)
+    with pytest.raises(CycleError):
+        cycle.save_note_draft(conn, week.id, ids[0], "za późno")
+    assert db.note_draft(conn, week.id, ids[0]) == ""
+
+
+def test_save_note_draft_outside_collecting_raises(conn, week, ids):
+    with pytest.raises(CycleError):
+        cycle.save_note_draft(conn, week.id, ids[0], "uwaga")
+
+
+def test_note_draft_removed_after_submit_preferences(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.save_note_draft(conn, week.id, ids[0], "szkic")
+    prefs = dataclasses.replace(make_preferences(ids[0]), note="szkic")
+    cycle.submit_preferences(conn, week.id, prefs, SETTINGS)
+    assert db.note_draft(conn, week.id, ids[0]) == ""
+    assert db.load_preferences(conn, week.id)[ids[0]].note == "szkic"
+
+
+def test_submit_preferences_rejects_note_over_200_chars(conn, week, ids):
+    to_collecting(conn, week.id)
+    prefs = dataclasses.replace(make_preferences(ids[0]), note="a" * (NOTE_MAX + 1))
+    with pytest.raises(CycleError):
+        cycle.submit_preferences(conn, week.id, prefs, SETTINGS)
+    assert db.load_preferences(conn, week.id) == {}
+
+
+def test_submit_preferences_accepts_note_of_200_chars(conn, week, ids):
+    to_collecting(conn, week.id)
+    prefs = dataclasses.replace(make_preferences(ids[0]), note="a" * NOTE_MAX)
+    cycle.submit_preferences(conn, week.id, prefs, SETTINGS)
+    assert db.load_preferences(conn, week.id)[ids[0]].note == "a" * NOTE_MAX
+
+
+# --- reminder_recipients ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("state", ["DRAFT", "GENERATED", "PUBLISHED"])
+def test_reminder_recipients_outside_collecting_raises(conn, week, ids, state):
+    STATE_BUILDERS[state](conn, week.id)
+    with pytest.raises(CycleError):
+        cycle.reminder_recipients(conn, week.id)
+
+
+def test_reminder_recipients_for_past_collecting_week_raises(conn, week, ids, monkeypatch):
+    to_collecting(conn, week.id)
+    monkeypatch.setattr(db, "_today", lambda: WEEK + timedelta(days=7))
+    with pytest.raises(CycleError):
+        cycle.reminder_recipients(conn, week.id)
+
+
+def test_reminder_recipients_unknown_week_raises(conn, week):
+    with pytest.raises(CycleError):
+        cycle.reminder_recipients(conn, 9999)
+
+
+def test_reminder_recipients_only_linked_without_answer(conn, week, ids):
+    link_telegram(conn, ids[0], 1001)
+    link_telegram(conn, ids[1], 1002)
+    link_telegram(conn, ids[2], 1003)
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS)
+    db.deactivate_employee(conn, ids[2])
+    # ids[3..] nie odpowiedzieli, ale nie mają Telegrama
+    assert cycle.reminder_recipients(conn, week.id) == {ids[1]: 1002}
+
+
+# --- NoteTooLong ------------------------------------------------------------------
+
+
+def test_note_too_long_is_a_cycle_error():
+    assert issubclass(cycle.NoteTooLong, CycleError)
+
+
+def test_save_note_draft_too_long_raises_note_too_long(conn, week, ids):
+    to_collecting(conn, week.id)
+    with pytest.raises(cycle.NoteTooLong):
+        cycle.save_note_draft(conn, week.id, ids[0], "a" * (NOTE_MAX + 1))
+
+
+def test_save_note_draft_closed_week_is_not_note_too_long(conn, week, ids):
+    """Zamknięte zbieranie to zwykły CycleError: bot nie prosi wtedy o krótszą uwagę."""
+    with pytest.raises(CycleError) as exc:
+        cycle.save_note_draft(conn, week.id, ids[0], "uwaga")
+    assert not isinstance(exc.value, cycle.NoteTooLong)
+
+
+def test_submit_preferences_too_long_note_raises_note_too_long(conn, week, ids):
+    to_collecting(conn, week.id)
+    prefs = dataclasses.replace(make_preferences(ids[0]), note="a" * (NOTE_MAX + 1))
+    with pytest.raises(cycle.NoteTooLong):
+        cycle.submit_preferences(conn, week.id, prefs, SETTINGS)
+
+
+def test_empty_note_draft_clears_previous(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.save_note_draft(conn, week.id, ids[0], "pierwsza")
+    assert cycle.save_note_draft(conn, week.id, ids[0], "   ") == ""
+    assert db.note_draft(conn, week.id, ids[0]) == ""
+
+
+# --- visible_schedule: co pracownik widzi w /grafik i /nastepny --------------------
+
+
+def test_visible_schedule_returns_published_week(conn, week, ids):
+    shown, reason = cycle.visible_schedule(conn, PREV)
+    assert reason is None and shown.id == db.get_week(conn, PREV).id
+
+
+def test_visible_schedule_missing_week_is_not_published(conn, week, ids):
+    assert cycle.visible_schedule(conn, NEXT) == (None, cycle.NOT_PUBLISHED)
+
+
+@pytest.mark.parametrize("state", ["DRAFT", "COLLECTING", "GENERATED"])
+def test_visible_schedule_unpublished_week_is_not_published(conn, week, ids, state):
+    STATE_BUILDERS[state](conn, week.id)
+    assert cycle.visible_schedule(conn, WEEK) == (None, cycle.NOT_PUBLISHED)
+
+
+def test_visible_schedule_published_week_is_visible(conn, week, ids):
+    to_published(conn, week.id)
+    shown, reason = cycle.visible_schedule(conn, WEEK)
+    assert reason is None and shown.id == week.id
+
+
+def test_visible_schedule_week_awaiting_resend_is_being_corrected(conn, week, ids):
+    to_needs_resend(conn, week.id)
+    assert cycle.visible_schedule(conn, WEEK) == (None, cycle.BEING_CORRECTED)
+
+
+def test_visible_schedule_after_resend_is_visible_again(conn, week, ids):
+    to_needs_resend(conn, week.id)
+    cycle.publish(conn, week.id, acknowledge_violations=True)
+    shown, reason = cycle.visible_schedule(conn, WEEK)
+    assert reason is None and shown.published_version == 2
+
+
+def test_visible_schedule_past_week_is_not_published(conn, week, ids):
+    to_published(conn, week.id)
+    assert cycle.visible_schedule(conn, WEEK, today=NEXT) == (None, cycle.NOT_PUBLISHED)
+    assert cycle.visible_schedule(conn, PREV, today=WEEK) == (None, cycle.NOT_PUBLISHED)
+
+
+def test_visible_schedule_on_last_day_of_week_is_still_visible(conn, week, ids):
+    to_published(conn, week.id)
+    shown, reason = cycle.visible_schedule(conn, WEEK, today=WEEK + timedelta(days=6))
+    assert reason is None and shown.id == week.id
+
+
+def test_visible_schedule_reasons_are_distinct():
+    assert cycle.NOT_PUBLISHED != cycle.BEING_CORRECTED
+
+
+def test_current_published_weeks_is_removed():
+    assert not hasattr(cycle, "current_published_weeks")
+
+
+# --- resend_recipients: ponowne wysłanie tej samej wersji --------------------------
+
+
+def test_resend_recipients_returns_linked_for_published_week(conn, week, ids):
+    link_telegram(conn, ids[0], 1001)
+    link_telegram(conn, ids[1], 1002)
+    to_published(conn, week.id)
+    assert cycle.resend_recipients(conn, week.id) == {ids[0]: 1001, ids[1]: 1002}
+
+
+def test_resend_recipients_does_not_change_version_or_state(conn, week, ids):
+    to_published(conn, week.id)
+    before = db.get_week_by_id(conn, week.id)
+    cycle.resend_recipients(conn, week.id)
+    after = db.get_week_by_id(conn, week.id)
+    assert (after.status, after.published_version, after.needs_resend) == (
+        before.status, before.published_version, before.needs_resend)
+
+
+@pytest.mark.parametrize("state", ["DRAFT", "COLLECTING", "GENERATED"])
+def test_resend_recipients_requires_published(conn, week, ids, state):
+    STATE_BUILDERS[state](conn, week.id)
+    with pytest.raises(CycleError, match="rozesłany"):
+        cycle.resend_recipients(conn, week.id)
+
+
+def test_resend_recipients_rejects_week_awaiting_resend(conn, week, ids):
+    to_needs_resend(conn, week.id)
+    with pytest.raises(CycleError, match="poprawki"):
+        cycle.resend_recipients(conn, week.id)
+
+
+def test_resend_recipients_rejects_past_week(conn, week, ids, monkeypatch):
+    to_published(conn, week.id)
+    monkeypatch.setattr(db, "_today", lambda: NEXT)
+    with pytest.raises(CycleError, match="minął"):
+        cycle.resend_recipients(conn, week.id)
+
+
+def test_resend_recipients_unknown_week(conn, week):
+    with pytest.raises(CycleError):
+        cycle.resend_recipients(conn, 9999)
+
+
+def test_resend_recipients_without_linked_is_empty(conn, week, ids):
+    to_published(conn, week.id)
+    assert cycle.resend_recipients(conn, week.id) == {}

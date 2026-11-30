@@ -562,3 +562,82 @@ def test_deactivated_name_can_be_reused(conn):
     (a,) = add_db_employees(conn, 1)
     db.deactivate_employee(conn, a.id)
     assert db.add_employee(conn, a.name).id != a.id
+
+
+# --- etap 6: powiązanie z botem i szkice uwag --------------------------------------
+
+
+def test_confirm_link_returns_employee_id(conn):
+    _a, b = add_db_employees(conn, 2)
+    request_id = db.create_link_request(conn, 701, 9701, None, b.id)
+    assert db.confirm_link(conn, request_id) == b.id
+    assert db.employee_by_telegram(conn, 701) == b
+
+
+def test_pending_link_for_returns_request_of_that_account(conn):
+    a, b = add_db_employees(conn, 2)
+    db.create_link_request(conn, 801, 9801, "konto_a", a.id)
+    rid = db.create_link_request(conn, 802, 9802, "konto_b", b.id)
+    pending = db.pending_link_for(conn, 802)
+    assert pending is not None and pending.id == rid and pending.employee_id == b.id
+
+
+def test_pending_link_for_none_for_unknown_account(conn):
+    add_db_employees(conn, 1)
+    assert db.pending_link_for(conn, 12345) is None
+
+
+def test_pending_link_for_none_after_confirm_or_reject(conn):
+    a, b = add_db_employees(conn, 2)
+    db.confirm_link(conn, db.create_link_request(conn, 901, 9901, None, a.id))
+    db.reject_link(conn, db.create_link_request(conn, 902, 9902, None, b.id))
+    assert db.pending_link_for(conn, 901) is None
+    assert db.pending_link_for(conn, 902) is None
+
+
+def test_note_draft_missing_is_empty_string(conn):
+    (a,) = add_db_employees(conn, 1)
+    week = db.get_or_create_week(conn, WEEK)
+    assert db.note_draft(conn, week.id, a.id) == ""
+
+
+def test_note_draft_upsert_overwrites(conn):
+    a, b = add_db_employees(conn, 2)
+    week = db.get_or_create_week(conn, WEEK)
+    db.save_note_draft(conn, week.id, a.id, "pierwsza")
+    db.save_note_draft(conn, week.id, a.id, "druga")
+    db.save_note_draft(conn, week.id, b.id, "inna osoba")
+    assert db.note_draft(conn, week.id, a.id) == "druga"
+    assert db.note_draft(conn, week.id, b.id) == "inna osoba"
+    assert conn.execute("SELECT COUNT(*) FROM note_drafts").fetchone()[0] == 2
+
+
+def test_note_draft_is_per_week(conn):
+    (a,) = add_db_employees(conn, 1)
+    w1, w2 = db.get_or_create_week(conn, WEEK), db.get_or_create_week(conn, WEEK + timedelta(days=7))
+    db.save_note_draft(conn, w1.id, a.id, "tydzień 1")
+    assert db.note_draft(conn, w2.id, a.id) == ""
+
+
+def test_delete_note_draft_removes_only_that_person(conn):
+    a, b = add_db_employees(conn, 2)
+    week = db.get_or_create_week(conn, WEEK)
+    db.save_note_draft(conn, week.id, a.id, "x")
+    db.save_note_draft(conn, week.id, b.id, "y")
+    db.delete_note_draft(conn, week.id, a.id)
+    db.delete_note_draft(conn, week.id, a.id)  # drugi raz: bez błędu
+    assert db.note_draft(conn, week.id, a.id) == ""
+    assert db.note_draft(conn, week.id, b.id) == "y"
+
+
+def test_note_draft_survives_reconnect(db_path):
+    conn = db.connect(db_path)
+    (a,) = add_db_employees(conn, 1)
+    week = db.get_or_create_week(conn, WEEK)
+    db.save_note_draft(conn, week.id, a.id, "po restarcie")
+    conn.close()
+    conn = db.connect(db_path)
+    try:
+        assert db.note_draft(conn, week.id, a.id) == "po restarcie"
+    finally:
+        conn.close()

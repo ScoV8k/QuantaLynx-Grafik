@@ -101,6 +101,12 @@
         </div>
         <div class="progress" aria-hidden="true"><div style="width: {{ (100 * done / total)|round|int if total else 0 }}%"></div></div>
         <p class="muted small">Grafik ułoży się sam, gdy odpowiedzą wszyscy. Kto nie odpowie do zamknięcia, będzie traktowany jako dostępny.</p>
+        {% set to_remind = ov.missing|select('in', linked)|list %}
+        {% if telegram and to_remind %}
+          <form method="post" action="/tydzien/{{ week.id }}/przypomnij" data-confirm-title="Wysłać przypomnienie?" data-confirm="Siatkę preferencji dostanie ponownie {{ to_remind|length }} os., które jeszcze nie odpowiedziały." data-confirm-ok="Przypomnij">
+            <button class="btn btn--sm" type="submit">Przypomnij przez Telegram ({{ to_remind|length }} os.)</button>
+          </form>
+        {% endif %}
       </div>
       <ul class="people">
         {% for e in ov.employees %}
@@ -143,7 +149,14 @@
   {% elif week.status.value == 'PUBLISHED' %}
     <div class="notice notice--ok row-between wrap">
       <span>Grafik rozesłany (wersja {{ week.published_version }}). W nagłej sytuacji kliknij zmianę, aby ją poprawić.</span>
-      <a class="btn btn--sm" href="/tydzien/{{ week.id }}/obrazek.png?pobierz=1">Pobierz obrazek</a>
+      <div class="row-gap">
+        {% if telegram and linked %}
+          <form method="post" action="/tydzien/{{ week.id }}/wyslij-ponownie" data-confirm-title="Wysłać grafik ponownie?" data-confirm="Ta sama wersja grafiku (wersja {{ week.published_version }}) trafi ponownie do {{ linked|length }} os. z Telegramem." data-confirm-ok="Wyślij ponownie">
+            <button class="btn btn--sm" type="submit">Roześlij ponownie</button>
+          </form>
+        {% endif %}
+        <a class="btn btn--sm" href="/tydzien/{{ week.id }}/obrazek.png?pobierz=1">Pobierz obrazek</a>
+      </div>
     </div>
   {% endif %}
 

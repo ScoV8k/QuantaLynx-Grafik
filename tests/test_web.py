@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import re
 import warnings
 from datetime import timedelta
@@ -12,8 +13,9 @@ with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     from fastapi.testclient import TestClient
 
-from conftest import TODAY
+from conftest import TODAY, link_telegram
 from grafik import db
+from grafik.bot import NotifyTimeout, Report
 from grafik.config import Settings
 from grafik.domain import WeekStatus, upcoming_week_start
 from grafik.seed import seed_demo
@@ -330,12 +332,11 @@ def test_publish_without_bot_does_not_claim_telegram_delivery(demo, db_path):
 
 def test_failed_notification_keeps_publication(demo, db_path):
     client, week_id, _ = generated(demo, db_path)
-    client.app.state.telegram_active = True
+    class Broken:
+        def send_schedule(self, week_id, recipients, version):
+            raise RuntimeError("brak sieci")
 
-    def broken(week_id, outcome):
-        raise RuntimeError("brak sieci")
-
-    client.app.state.on_publish = broken
+    client.app.state.notifier = Broken()
     r = client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}, headers=HX)
     assert "err=" in r.headers["HX-Redirect"]
     assert status(db_path, week_id) is WeekStatus.PUBLISHED
@@ -456,7 +457,7 @@ def _touch_monday_morning(conn, week_id: int) -> None:
 
 
 def test_image_version_of_generated_week(conn):
-    from grafik.web.app import image_version
+    from grafik.cycle import image_version
 
     week = _generated_week(conn)
     assert week.published_version == 0
@@ -465,7 +466,7 @@ def test_image_version_of_generated_week(conn):
 
 def test_image_version_of_published_week(conn):
     from grafik import cycle
-    from grafik.web.app import image_version
+    from grafik.cycle import image_version
 
     week = _generated_week(conn)
     cycle.publish(conn, week.id)
@@ -476,7 +477,7 @@ def test_image_version_of_published_week(conn):
 
 def test_image_version_of_corrected_week_awaiting_resend(conn):
     from grafik import cycle
-    from grafik.web.app import image_version
+    from grafik.cycle import image_version
 
     week = _generated_week(conn)
     cycle.publish(conn, week.id)
@@ -488,7 +489,7 @@ def test_image_version_of_corrected_week_awaiting_resend(conn):
 
 def test_image_version_before_first_publish_matches_published_version(conn):
     from grafik import cycle
-    from grafik.web.app import image_version
+    from grafik.cycle import image_version
 
     week = _generated_week(conn)
     expected = image_version(week)["version"]
@@ -498,7 +499,7 @@ def test_image_version_before_first_publish_matches_published_version(conn):
 
 def test_image_version_before_correction_matches_published_version(conn):
     from grafik import cycle
-    from grafik.web.app import image_version
+    from grafik.cycle import image_version
 
     week = _generated_week(conn)
     cycle.publish(conn, week.id)
@@ -507,3 +508,419 @@ def test_image_version_before_correction_matches_published_version(conn):
     out = cycle.publish(conn, week.id)
     assert out.published and out.is_correction
     assert out.version == expected["version"] and expected["corrected"]
+
+
+# --- etap 6: bot Telegram (atrapa notifiera) ------------------------------------------
+
+
+class FakeNotifier:
+    """Atrapa TelegramNotifier: zapisuje wywołania; `fail` = employee_id -> powód; `error` = wyjątek;
+    `link_report` = wynik account_linked (raport wysyłki siatki albo None)."""
+
+    def __init__(self, fail: dict[int, str] | None = None, error: Exception | None = None,
+                 link_report: Report | None = None) -> None:
+        self.fail, self.error, self.link_report = fail or {}, error, link_report
+        self.grids: list[tuple] = []
+        self.schedules: list[tuple] = []
+        self.linked: list[int] = []
+
+    def _report(self, recipients) -> Report:
+        if self.error is not None:
+            raise self.error
+        return Report(sent=sorted(e for e in recipients if e not in self.fail),
+                      failed={e: why for e, why in self.fail.items() if e in recipients})
+
+    def send_grids(self, week_id, recipients, reminder=False):
+        self.grids.append((week_id, dict(recipients), reminder))
+        return self._report(recipients)
+
+    def send_schedule(self, week_id, recipients, version):
+        self.schedules.append((week_id, dict(recipients), version))
+        return self._report(recipients)
+
+    def account_linked(self, employee_id):
+        self.linked.append(employee_id)
+        return self.link_report
+
+
+def _link(db_path, pairs: dict[int, int]) -> None:
+    conn = db.connect(db_path)
+    try:
+        for employee_id, chat in pairs.items():
+            link_telegram(conn, employee_id, chat)
+    finally:
+        conn.close()
+
+
+def _names(db_path) -> dict[int, str]:
+    conn = db.connect(db_path)
+    try:
+        return {e.id: e.name for e in db.list_employees(conn)}
+    finally:
+        conn.close()
+
+
+def _toasts(r) -> list[tuple[str, str]]:
+    return [(kind, html_lib.unescape(text)) for kind, text in toasts(r.text)]
+
+
+def test_remind_without_notifier_shows_error(demo):
+    client, week_id, _ = demo
+    client.post(f"/tydzien/{week_id}/start")
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/przypomnij"))[0]
+    assert kind == "err" and "Bot Telegram nie działa" in text
+
+
+def test_remind_sends_only_to_linked_without_answer(demo, db_path):
+    client, week_id, ids = demo
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    client.post(f"/tydzien/{week_id}/start")
+    client.post("/symulator", data={"employee": str(ids[0])})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    r = client.post(f"/tydzien/{week_id}/przypomnij")
+    assert fake.grids == [(week_id, {ids[1]: 2002}, True)]
+    kind, text = _toasts(r)[0]
+    assert kind == "ok" and "Przypomnienie" in text and "1 z 1" in text
+
+
+def test_remind_when_all_linked_answered(demo, db_path):
+    client, week_id, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    client.post(f"/tydzien/{week_id}/start")
+    client.post("/symulator", data={"employee": str(ids[0])})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/przypomnij"))[0]
+    assert kind == "ok" and "Nie ma komu przypominać" in text
+    assert fake.grids == []
+
+
+def test_remind_outside_collecting_shows_error(demo):
+    client, week_id, _ = demo
+    client.app.state.notifier = FakeNotifier()
+    assert _toasts(client.post(f"/tydzien/{week_id}/przypomnij"))[0][0] == "err"
+
+
+def test_remind_button_visible_only_with_bot_and_missing_linked(demo, db_path):
+    client, week_id, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    client.post(f"/tydzien/{week_id}/start")
+    assert "/przypomnij" not in client.get("/tydzien").text
+    client.app.state.notifier = FakeNotifier()
+    assert f"/tydzien/{week_id}/przypomnij" in client.get("/tydzien").text
+
+
+def test_start_collecting_sends_grids_through_notifier(demo, db_path):
+    client, week_id, ids = demo
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/start"))[0]
+    assert fake.grids == [(week_id, {ids[0]: 2001, ids[1]: 2002}, False)]
+    assert kind == "ok" and "2 z 2" in text
+
+
+def test_start_collecting_with_failed_delivery_shows_error(demo, db_path):
+    client, week_id, ids = demo
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    client.app.state.notifier = FakeNotifier(fail={ids[1]: "zablokował(a) bota"})
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/start"))[0]
+    names = _names(db_path)
+    assert kind == "err" and f"nie dotarło do: {names[ids[1]]} (zablokował(a) bota)" in text
+    assert status(db_path, week_id) is WeekStatus.COLLECTING
+
+
+def test_publish_with_failed_delivery_shows_error_and_unlinked(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    fake = FakeNotifier(fail={ids[0]: "zablokował(a) bota"})
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}))[0]
+    names = _names(db_path)
+    assert kind == "err"
+    assert "1 z 2" in text
+    assert f"nie dotarło do: {names[ids[0]]} (zablokował(a) bota)" in text
+    assert "bez Telegrama" in text and names[ids[2]] in text and names[ids[1]] not in text.split("bez Telegrama")[1]
+    assert status(db_path, week_id) is WeekStatus.PUBLISHED
+    assert fake.schedules == [(week_id, {ids[0]: 2001, ids[1]: 2002}, 1)]
+
+
+def test_publish_with_full_delivery_shows_ok(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    _link(db_path, {i: 3000 + i for i in ids})
+    client.app.state.notifier = FakeNotifier()
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}))[0]
+    assert kind == "ok" and f"{len(ids)} z {len(ids)}" in text and "bez Telegrama" not in text
+
+
+def test_link_confirm_calls_account_linked(demo, db_path):
+    client, _, ids = demo
+    conn = db.connect(db_path)
+    rid = db.create_link_request(conn, 111, 111, None, ids[2])
+    conn.close()
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    assert ("ok", "Konto Telegram powiązane") in _toasts(client.post(f"/powiazania/{rid}/potwierdz"))
+    assert fake.linked == [ids[2]]
+
+
+def test_link_confirm_survives_notifier_error(demo, db_path):
+    client, _, ids = demo
+    conn = db.connect(db_path)
+    rid = db.create_link_request(conn, 111, 111, None, ids[2])
+    conn.close()
+
+    class Broken(FakeNotifier):
+        def account_linked(self, employee_id):
+            raise RuntimeError("brak sieci")
+
+    client.app.state.notifier = Broken()
+    kind, text = _toasts(client.post(f"/powiazania/{rid}/potwierdz"))[0]
+    assert kind == "err" and "Konto powiązane" in text
+    conn = db.connect(db_path)
+    assert ids[2] in db.telegram_chat_ids(conn)
+    conn.close()
+
+
+def test_lifespan_with_token_when_bot_does_not_start(db_path, monkeypatch):
+    import grafik.bot
+
+    calls = []
+
+    async def no_bot(settings):
+        calls.append(settings)
+        return None
+
+    monkeypatch.setattr(grafik.bot, "start_bot", no_bot)
+    app = create_app(Settings(database_path=str(db_path), solver_time_limit_s=5, telegram_bot_token="123:fikcyjny"))
+    with TestClient(app) as c:
+        assert len(calls) == 1
+        assert c.app.state.notifier is None
+        assert c.get("/tydzien").status_code == 200
+
+
+def test_lifespan_sets_notifier_and_stops_runner(db_path, monkeypatch):
+    import grafik.bot
+
+    stopped = []
+    notifier = FakeNotifier()
+
+    class Runner:
+        def __init__(self):
+            self.notifier = notifier
+
+        async def stop(self):
+            stopped.append(True)
+
+    async def fake_start(settings):
+        return Runner()
+
+    monkeypatch.setattr(grafik.bot, "start_bot", fake_start)
+    app = create_app(Settings(database_path=str(db_path), solver_time_limit_s=5, telegram_bot_token="123:fikcyjny"))
+    with TestClient(app) as c:
+        assert c.app.state.notifier is notifier
+    assert stopped == [True] and app.state.notifier is None
+
+
+def test_lifespan_without_token_does_not_start_bot(db_path, monkeypatch):
+    import grafik.bot
+
+    async def must_not_run(settings):
+        raise AssertionError("bot nie powinien startować bez tokenu")
+
+    monkeypatch.setattr(grafik.bot, "start_bot", must_not_run)
+    with TestClient(create_app(Settings(database_path=str(db_path)))) as c:
+        assert c.app.state.notifier is None
+
+
+# --- W3: przekroczenie czasu notifiera ---------------------------------------------
+# TelegramNotifier._run zamienia przekroczenie czasu na bot.NotifyTimeout z czytelnym komunikatem
+# (konwersję sprawdza test w test_bot.py); tu atrapa rzuca od razu NotifyTimeout.
+
+TIMEOUT = NotifyTimeout("przekroczono czas wysyłki – część wiadomości mogła dotrzeć")
+
+
+def test_publish_notifier_timeout_message_mentions_time(demo, db_path):
+    """W3: komunikat nie może się kończyć pustym ': ' – ma mówić o przekroczeniu czasu."""
+    client, week_id, _ = generated(demo, db_path)
+    client.app.state.notifier = FakeNotifier(error=TIMEOUT)
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}))[0]
+    assert kind == "err"
+    assert not text.rstrip().endswith(":")
+    assert "przekroczono czas" in text
+    assert status(db_path, week_id) is WeekStatus.PUBLISHED
+
+
+def test_start_collecting_notifier_timeout_message_mentions_time(demo, db_path):
+    """W3: to samo przy wysyłce siatki po starcie zbierania."""
+    client, week_id, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier(error=TIMEOUT)
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/start"))[0]
+    assert kind == "err"
+    assert not text.rstrip().endswith(":")
+    assert "przekroczono czas" in text
+    assert status(db_path, week_id) is WeekStatus.COLLECTING
+
+
+# --- potwierdzenie powiązania: raport wysyłki siatki ------------------------------------
+
+
+def _link_request(db_path, user_id: int, employee_id: int) -> int:
+    conn = db.connect(db_path)
+    try:
+        return db.create_link_request(conn, user_id, user_id, None, employee_id)
+    finally:
+        conn.close()
+
+
+def test_link_confirm_shows_error_when_grid_did_not_arrive(demo, db_path):
+    client, _, ids = demo
+    rid = _link_request(db_path, 111, ids[2])
+    client.app.state.notifier = FakeNotifier(link_report=Report(failed={ids[2]: "zablokował(a) bota"}))
+    kind, text = _toasts(client.post(f"/powiazania/{rid}/potwierdz"))[0]
+    assert kind == "err"
+    assert "siatka preferencji nie dotarła" in text and "zablokował(a) bota" in text
+
+
+def test_link_confirm_ok_when_grid_arrived(demo, db_path):
+    client, _, ids = demo
+    rid = _link_request(db_path, 111, ids[2])
+    client.app.state.notifier = FakeNotifier(link_report=Report(sent=[ids[2]]))
+    assert ("ok", "Konto Telegram powiązane") in _toasts(client.post(f"/powiazania/{rid}/potwierdz"))
+
+
+# --- ponowne wysłanie rozesłanego grafiku (/wyslij-ponownie) ---------------------------
+
+
+def _week(db_path, week_id: int) -> db.Week:
+    conn = db.connect(db_path)
+    try:
+        return db.get_week_by_id(conn, week_id)
+    finally:
+        conn.close()
+
+
+def published(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}, headers=HX)
+    assert status(db_path, week_id) is WeekStatus.PUBLISHED
+    return client, week_id, ids
+
+
+def test_resend_without_notifier_shows_error(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0]
+    assert kind == "err" and "Bot Telegram nie działa" in text
+
+
+def test_resend_sends_same_version_to_linked(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    before = _week(db_path, week_id)
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0]
+    assert kind == "ok" and "wysłany ponownie" in text and "2 z 2" in text
+    assert fake.schedules == [(week_id, {ids[0]: 2001, ids[1]: 2002}, before.published_version)]
+
+
+def test_resend_does_not_change_version_or_state(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    before = _week(db_path, week_id)
+    client.app.state.notifier = FakeNotifier()
+    client.post(f"/tydzien/{week_id}/wyslij-ponownie")
+    after = _week(db_path, week_id)
+    assert (after.status, after.published_version, after.needs_resend) == (
+        WeekStatus.PUBLISHED, before.published_version, False)
+
+
+def test_resend_with_failed_delivery_shows_error(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    client.app.state.notifier = FakeNotifier(fail={ids[1]: "nie znaleziono czatu"})
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0]
+    assert kind == "err" and "1 z 2" in text and "nie znaleziono czatu" in text
+
+
+def test_resend_of_week_awaiting_correction_shows_error(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.post(f"/tydzien/{week_id}/zmiana/0/morning", data={"employee": [str(ids[2]), str(ids[3])]}, headers=HX)
+    assert _week(db_path, week_id).needs_resend
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, _ = _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0]
+    assert kind == "err" and fake.schedules == []
+
+
+def test_resend_of_unpublished_week_shows_error(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    assert _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0][0] == "err"
+    assert fake.schedules == []
+
+
+def test_resend_without_linked_shows_error(demo, db_path):
+    client, week_id, _ = published(demo, db_path)
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    assert _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0][0] == "err"
+    assert fake.schedules == []
+
+
+def test_resend_unknown_week_shows_error(client):
+    client.app.state.notifier = FakeNotifier()
+    assert _toasts(client.post("/tydzien/999/wyslij-ponownie"))[0][0] == "err"
+
+
+def test_resend_notifier_timeout_keeps_publication(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier(error=TIMEOUT)
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0]
+    assert kind == "err" and "przekroczono czas" in text
+    assert status(db_path, week_id) is WeekStatus.PUBLISHED
+
+
+def test_resend_button_hidden_without_bot(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    html = client.get("/tydzien").text
+    assert "/wyslij-ponownie" not in html
+    assert "Pobierz obrazek" in html
+
+
+def test_resend_button_visible_with_bot_and_linked(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier()
+    html = client.get("/tydzien").text
+    assert f"/tydzien/{week_id}/wyslij-ponownie" in html and "Roześlij ponownie" in html
+
+
+def test_resend_button_hidden_without_linked(demo, db_path):
+    client, _, _ = published(demo, db_path)
+    client.app.state.notifier = FakeNotifier()
+    assert "/wyslij-ponownie" not in client.get("/tydzien").text
+
+
+def test_resend_button_hidden_when_week_awaits_correction(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.post(f"/tydzien/{week_id}/zmiana/0/morning", data={"employee": [str(ids[2]), str(ids[3])]}, headers=HX)
+    client.app.state.notifier = FakeNotifier()
+    html = client.get("/tydzien").text
+    assert "/wyslij-ponownie" not in html and "Roześlij poprawiony grafik" in html
+
+
+def test_resend_button_hidden_before_publish(demo, db_path):
+    client, _, ids = generated(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier()
+    assert "/wyslij-ponownie" not in client.get("/tydzien").text

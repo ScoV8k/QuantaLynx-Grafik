@@ -17,6 +17,7 @@ from datetime import date, timedelta
 from grafik import db
 from grafik.config import Settings
 from grafik.domain import (
+    NOTE_MAX_CHARS,
     STAFF_PER_SHIFT,
     Employee,
     Preferences,
@@ -43,6 +44,10 @@ PUBLISH = "publish"
 
 class CycleError(Exception):
     """Akcja niedozwolona w obecnym stanie. Komunikat po polsku, do pokazania użytkownikowi."""
+
+
+class NoteTooLong(CycleError):
+    """Uwaga przekracza NOTE_MAX_CHARS (można ją poprawić i spróbować ponownie)."""
 
 
 @dataclass
@@ -156,6 +161,8 @@ def submit_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preference
     _require(week, {WeekStatus.COLLECTING}, "Zbieranie preferencji jest zamknięte")
     if not db.is_active(conn, prefs.employee_id):
         raise CycleError("Nieznany lub nieaktywny pracownik")
+    if len(prefs.note) > NOTE_MAX_CHARS:
+        raise NoteTooLong(f"Uwaga może mieć najwyżej {NOTE_MAX_CHARS} znaków")
     try:
         # status sprawdzany ponownie w transakcji zapisu: odpowiedź nie trafi do zamkniętego tygodnia
         db.save_preferences(conn, week_id, prefs, require_status=WeekStatus.COLLECTING)
@@ -173,6 +180,82 @@ def submit_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preference
             # odpowiedź jest zapisana; grafik wygeneruje menadżerka, gdy usunie przeszkodę
             return SubmitOutcome(auto_generate=GenerateOutcome(generated=False, message=str(exc)))
     return SubmitOutcome()
+
+
+def open_week_for(conn: sqlite3.Connection, employee_id: int, today: date | None = None) -> db.Week | None:
+    """Tydzień, na który ta osoba może teraz wysłać preferencje (zbieranie trwa, jeszcze nie odpowiedziała)."""
+    today = today or db._today()
+    for week in db.weeks_from(conn, today - timedelta(days=today.weekday())):
+        if week.status is WeekStatus.COLLECTING and submission_blocker(conn, week.id, employee_id, today) is None:
+            return week
+    return None
+
+
+def submission_blocker(conn: sqlite3.Connection, week_id: int, employee_id: int,
+                       today: date | None = None) -> str | None:
+    """Dlaczego ta osoba nie może teraz wysłać preferencji na ten tydzień (None = może)."""
+    try:
+        week = db.get_week_by_id(conn, week_id)
+    except KeyError:
+        return "Nie ma takiego tygodnia"
+    if _is_past(week, today) or week.status is not WeekStatus.COLLECTING:
+        return "Zbieranie preferencji jest zamknięte"
+    if not db.is_active(conn, employee_id):
+        return "Nieznany lub nieaktywny pracownik"
+    if employee_id in db.load_preferences(conn, week_id):
+        return "Preferencje na ten tydzień zostały już wysłane"
+    return None
+
+
+def save_note_draft(conn: sqlite3.Connection, week_id: int, employee_id: int, note: str) -> str:
+    """Uwaga wpisana w bocie przed wysłaniem siatki. Zwraca zapisaną (przyciętą z białych znaków) treść."""
+    if (reason := submission_blocker(conn, week_id, employee_id)) is not None:
+        raise CycleError(reason)
+    note = " ".join(note.split())
+    if len(note) > NOTE_MAX_CHARS:
+        raise NoteTooLong(f"Uwaga może mieć najwyżej {NOTE_MAX_CHARS} znaków (masz {len(note)})")
+    db.save_note_draft(conn, week_id, employee_id, note)
+    return note
+
+
+def reminder_recipients(conn: sqlite3.Connection, week_id: int) -> dict[int, int]:
+    """Powiązani z Telegramem, którzy jeszcze nie odpowiedzieli (employee_id -> chat_id)."""
+    week = _week(conn, week_id)
+    if _is_past(week) or week.status is not WeekStatus.COLLECTING:
+        raise CycleError("Przypomnieć można tylko w trakcie zbierania preferencji")
+    missing = set(missing_responses(conn, week_id))
+    return {eid: chat for eid, chat in db.telegram_chat_ids(conn).items() if eid in missing}
+
+
+# co pokazać pracownikowi na prośbę o grafik (powód zamiast grafiku)
+NOT_PUBLISHED = "not_published"
+BEING_CORRECTED = "being_corrected"
+
+
+def visible_schedule(conn: sqlite3.Connection, week_start: date,
+                     today: date | None = None) -> tuple[db.Week | None, str | None]:
+    """Grafik, który pracownik może zobaczyć na dany tydzień: (tydzień, None) albo (None, powód).
+
+    Pokazujemy tylko rozesłaną wersję. Gdy menadżerka poprawia grafik po rozesłaniu
+    (needs_resend), zmiany są zapisane w miejscu, więc starej wersji nie ma: powód BEING_CORRECTED.
+    """
+    week = db.get_week(conn, week_start)
+    if week is None or week.status is not WeekStatus.PUBLISHED or _is_past(week, today):
+        return None, NOT_PUBLISHED
+    if week.needs_resend:
+        return None, BEING_CORRECTED
+    return week, None
+
+
+def resend_recipients(conn: sqlite3.Connection, week_id: int) -> dict[int, int]:
+    """Ponowne wysłanie tej samej, już rozesłanej wersji (np. komuś nie dotarło). Bez zmiany wersji."""
+    week = _week(conn, week_id)
+    if _is_past(week):
+        raise CycleError("Ten tydzień już minął")
+    _require(week, {WeekStatus.PUBLISHED}, "Ponownie wysłać można tylko rozesłany grafik")
+    if week.needs_resend:
+        raise CycleError("Grafik ma nierozesłane poprawki – roześlij poprawiony grafik")
+    return db.telegram_chat_ids(conn)
 
 
 def missing_responses(conn: sqlite3.Connection, week_id: int) -> list[int]:
@@ -310,6 +393,14 @@ def publish(conn: sqlite3.Connection, week_id: int, acknowledge_violations: bool
         recipients=db.telegram_chat_ids(conn),
         is_correction=is_correction,
     )
+
+
+def image_version(week: db.Week) -> dict:
+    """Wersja na obrazku: rozesłana albo ta, która zaraz zostanie rozesłana."""
+    if week.status is WeekStatus.PUBLISHED and not week.needs_resend:
+        return {"version": max(1, week.published_version), "corrected": week.published_version > 1}
+    nxt = week.published_version + 1
+    return {"version": nxt, "corrected": nxt > 1}
 
 
 # --- podgląd ---------------------------------------------------------------------

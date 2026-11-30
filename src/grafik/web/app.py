@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
@@ -16,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from grafik import cycle, db
 from grafik.config import Settings
-from grafik.domain import ALL_SLOTS, Availability, Preferences, Shift, Slot, WeekStatus, upcoming_week_start
+from grafik.domain import ALL_SLOTS, NOTE_MAX_CHARS, Availability, Preferences, Shift, Slot, WeekStatus, upcoming_week_start
 from grafik.render import download_image, telegram_image
 from grafik.web import views
 
@@ -24,11 +25,29 @@ HERE = Path(__file__).parent
 templates = Jinja2Templates(directory=HERE / "templates")
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Bot Telegram startuje razem z panelem (ta sama pętla), jeśli jest token."""
+    runner = None
+    if app.state.settings.telegram_enabled:
+        from grafik.bot import start_bot
+
+        runner = await start_bot(app.state.settings)
+        if runner is not None:
+            app.state.notifier = runner.notifier
+    try:
+        yield
+    finally:
+        if runner is not None:
+            app.state.notifier = None
+            await runner.stop()
+
+
 def create_app(settings: Settings) -> FastAPI:
-    app = FastAPI(title="Grafik", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Grafik", docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
     app.state.settings = settings
-    app.state.telegram_active = False  # ustawi bot (etap 6), gdy faktycznie działa
-    app.state.on_publish = None  # bot podpina tu wysyłkę grafiku
+    # TelegramNotifier, gdy bot działa; None = tryb symulatora (bez tokenu albo bot nie wystartował)
+    app.state.notifier = None
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
     @app.middleware("http")
@@ -74,7 +93,7 @@ Conn = Depends(get_conn)
 def _render(request: Request, name: str, **ctx) -> HTMLResponse:
     ctx.setdefault("ok", request.query_params.get("ok"))
     ctx.setdefault("err", request.query_params.get("err"))
-    return templates.TemplateResponse(request, name, {"telegram": request.app.state.telegram_active, **ctx})
+    return templates.TemplateResponse(request, name, {"telegram": _notifier(request) is not None, **ctx})
 
 
 def _back(url: str, ok: str | None = None, err: str | None = None, htmx: bool = False) -> Response:
@@ -85,6 +104,17 @@ def _back(url: str, ok: str | None = None, err: str | None = None, htmx: bool = 
     if htmx:
         return Response(status_code=204, headers={"HX-Redirect": target})
     return RedirectResponse(target, status_code=303)
+
+
+def _notifier(request: Request):
+    return request.app.state.notifier
+
+
+def _delivery(report, names: dict[int, str]) -> str:
+    """'nie dotarło do: Ola (zablokował(a) bota), …' albo pusty napis."""
+    if not report.failed:
+        return ""
+    return "nie dotarło do: " + ", ".join(f"{names.get(eid, eid)} ({why})" for eid, why in report.failed.items())
 
 
 def _week_url(week: db.Week) -> str:
@@ -114,14 +144,6 @@ def _int(value: object) -> int | None:
         return int(str(value))
     except (TypeError, ValueError):
         return None
-
-
-def image_version(week: db.Week) -> dict:
-    """Wersja na obrazku: rozesłana albo ta, która zaraz zostanie rozesłana."""
-    if week.status is WeekStatus.PUBLISHED and not week.needs_resend:
-        return {"version": max(1, week.published_version), "corrected": week.published_version > 1}
-    nxt = week.published_version + 1
-    return {"version": nxt, "corrected": nxt > 1}
 
 
 def _names(conn: sqlite3.Connection) -> dict[int, str]:
@@ -186,11 +208,37 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             recipients = cycle.start_collecting(conn, week_id)
         except cycle.CycleError as exc:
             return _back(_week_url(week), err=str(exc))
-        # wysyłkę siatki podepnie bot w etapie 6
-        msg = (f"Zbieranie rozpoczęte – siatkę dostanie {len(recipients)} os. przez Telegram"
-               if recipients and request.app.state.telegram_active
-               else "Zbieranie rozpoczęte – preferencje można wpisać w symulatorze")
+        notifier = _notifier(request)
+        if notifier is None or not recipients:
+            return _back(_week_url(week), ok="Zbieranie rozpoczęte – preferencje można wpisać w symulatorze")
+        return _send_grids(notifier, conn, week, recipients, "Zbieranie rozpoczęte")
+
+    def _send_grids(notifier, conn: sqlite3.Connection, week: db.Week, recipients: dict[int, int],
+                    what: str, reminder: bool = False) -> Response:
+        try:
+            report = notifier.send_grids(week.id, recipients, reminder=reminder)
+        except Exception as exc:  # noqa: BLE001 - stan tygodnia już zapisany; wysyłkę można powtórzyć
+            return _back(_week_url(week), err=f"{what}, ale wysyłka siatki przez Telegram nie powiodła się: {exc}")
+        msg = f"{what} – siatkę wysłano do {len(report.sent)} z {len(recipients)} os. przez Telegram"
+        if report.failed:
+            return _back(_week_url(week), err=f"{msg}; {_delivery(report, _names(conn))}")
         return _back(_week_url(week), ok=msg)
+
+    @app.post("/tydzien/{week_id}/przypomnij")
+    def remind(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        notifier = _notifier(request)
+        if notifier is None:
+            return _back(_week_url(week), err="Bot Telegram nie działa – przypomnienie nie zostało wysłane")
+        try:
+            recipients = cycle.reminder_recipients(conn, week_id)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        if not recipients:
+            return _back(_week_url(week), ok="Nie ma komu przypominać – wszyscy z Telegramem już odpowiedzieli")
+        return _send_grids(notifier, conn, week, recipients, "Przypomnienie", reminder=True)
 
     @app.post("/tydzien/{week_id}/kolejny")
     def plan_next(week_id: int, conn: sqlite3.Connection = Conn) -> Response:
@@ -275,11 +323,11 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         headers = {"Cache-Control": "no-store"}
         if pobierz in ("1", "true"):
             # cały grafik z godzinami, wyższa rozdzielczość – do pobrania na komputer
-            png = download_image(week.week_start, employees, schedule, **image_version(week))
+            png = download_image(week.week_start, employees, schedule, **cycle.image_version(week))
             headers["Content-Disposition"] = f'attachment; filename="grafik-{week.week_start.isoformat()}.png"'
         else:
             # to, co dostaje pracownik na Telegramie (opcjonalnie z jego wyróżnionym wierszem)
-            png = telegram_image(week.week_start, employees, schedule, **image_version(week), highlight=_int(dla))
+            png = telegram_image(week.week_start, employees, schedule, **cycle.image_version(week), highlight=_int(dla))
         return Response(png, media_type="image/png", headers=headers)
 
     # ---- rozesłanie (okno) ----
@@ -318,17 +366,46 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             return _render(request, "_publish.html", **_publish_ctx(conn, db.get_week_by_id(conn, week_id)),
                            need_ack=True)
         what = "Poprawiony grafik" if out.is_correction else "Grafik"
-        notify = request.app.state.on_publish
-        if notify is None or not request.app.state.telegram_active:
+        htmx = _is_htmx(request)
+        notifier = _notifier(request)
+        if notifier is None:
             return _back(_week_url(week), ok=f"{what} oznaczony jako rozesłany (bez wysyłki przez Telegram) · "
-                                            f"wersja {out.version}", htmx=_is_htmx(request))
+                                            f"wersja {out.version}", htmx=htmx)
+        return _send_schedule(notifier, conn, week, out.recipients, out.version,
+                              f"{what} opublikowany (wersja {out.version})",
+                              f"{what} rozesłany", f" · wersja {out.version}", htmx)
+
+    def _send_schedule(notifier, conn: sqlite3.Connection, week: db.Week, recipients: dict[int, int],
+                       version: int, failed_what: str, done_what: str, suffix: str = "",
+                       htmx: bool = False) -> Response:
         try:
-            notify(week_id, out)
+            report = notifier.send_schedule(week.id, recipients, version)
         except Exception as exc:  # noqa: BLE001 - publikacja już zapisana; wysyłkę można powtórzyć
-            return _back(_week_url(week), err=f"{what} opublikowany (wersja {out.version}), ale wysyłka nie "
-                                             f"powiodła się: {exc}", htmx=_is_htmx(request))
-        return _back(_week_url(week), ok=f"{what} rozesłany do {len(out.recipients)} os. przez Telegram · "
-                                        f"wersja {out.version}", htmx=_is_htmx(request))
+            return _back(_week_url(week), err=f"{failed_what}, ale wysyłka nie powiodła się: {exc}", htmx=htmx)
+        msg = f"{done_what} do {len(report.sent)} z {len(recipients)} os. przez Telegram{suffix}"
+        unlinked = [e.name for e in db.list_employees(conn) if e.id not in recipients]
+        if unlinked:
+            msg += f" · bez Telegrama (przekaż osobiście): {', '.join(unlinked)}"
+        if report.failed:
+            return _back(_week_url(week), err=f"{msg}; {_delivery(report, _names(conn))}", htmx=htmx)
+        return _back(_week_url(week), ok=msg, htmx=htmx)
+
+    @app.post("/tydzien/{week_id}/wyslij-ponownie")
+    def resend(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        notifier = _notifier(request)
+        if notifier is None:
+            return _back(_week_url(week), err="Bot Telegram nie działa – grafik nie został wysłany")
+        try:
+            recipients = cycle.resend_recipients(conn, week_id)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        if not recipients:
+            return _back(_week_url(week), err="Nikt nie ma powiązanego konta Telegram")
+        return _send_schedule(notifier, conn, week, recipients, week.published_version,
+                              "Grafik", "Grafik wysłany ponownie", f" · wersja {week.published_version}")
 
     # ---- symulator ----
 
@@ -346,7 +423,7 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             selected_name=next((e.name for e in employees if e.id == selected), None),
             collecting=week.status is WeekStatus.COLLECTING,
             shifts=[(Shift.MORNING, "7–15"), (Shift.EVENING, "15–23")],
-            prefs=[("CAN", "mogę"), ("PREFER_NOT", "wolę nie"), ("CANNOT", "nie mogę")],
+            prefs=[("CAN", "mogę"), ("PREFER_NOT", "wolę nie"), ("CANNOT", "nie mogę")], note_max=NOTE_MAX_CHARS,
         )
 
     @app.post("/symulator")
@@ -360,7 +437,7 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         for slot in ALL_SLOTS:
             value = str(form.get(f"c_{slot.day}_{slot.shift.name}", "CAN"))
             grid[slot] = Availability[value] if value in Availability.__members__ else Availability.CAN
-        prefs = Preferences(employee_id, grid=grid, note=str(form.get("note", "")).strip()[:500])
+        prefs = Preferences(employee_id, grid=grid, note=str(form.get("note", "")).strip()[:NOTE_MAX_CHARS])
         try:
             # w puli wątków: ostatnia odpowiedź uruchamia solver, który nie może blokować serwera
             out = await run_in_threadpool(cycle.submit_preferences, conn, week.id, prefs, request.app.state.settings)
@@ -412,13 +489,23 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         return _back("/pracownicy", ok="Pracownik dezaktywowany (zostaje w historii)")
 
     @app.post("/powiazania/{request_id}/potwierdz")
-    def link_confirm(request_id: int, conn: sqlite3.Connection = Conn) -> Response:
+    def link_confirm(request: Request, request_id: int, conn: sqlite3.Connection = Conn) -> Response:
         try:
-            db.confirm_link(conn, request_id)
+            employee_id = db.confirm_link(conn, request_id)
         except KeyError:
             return _back("/pracownicy", err="Nie ma takiej prośby o powiązanie")
         except ValueError:
             return _back("/pracownicy", err="Tę prośbę już rozpatrzono")
+        notifier = _notifier(request)
+        if notifier is not None:
+            try:
+                grid = notifier.account_linked(employee_id)
+            except Exception as exc:  # noqa: BLE001 - powiązanie zapisane; pracownik może wysłać /start
+                return _back("/pracownicy", err=f"Konto powiązane, ale bot nie wysłał powitania: {exc}")
+            if grid is not None and grid.failed:
+                why = next(iter(grid.failed.values()))
+                return _back("/pracownicy", err=f"Konto powiązane, ale siatka preferencji nie dotarła ({why}) – "
+                                                "pracownik może wysłać /start")
         return _back("/pracownicy", ok="Konto Telegram powiązane")
 
     @app.post("/powiazania/{request_id}/odrzuc")

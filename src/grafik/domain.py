@@ -13,6 +13,7 @@ SHIFT_HOURS = 8
 STAFF_PER_SHIFT = 2
 DEFAULT_WEEKLY_HOURS_LIMIT = 40
 WEEKEND_HISTORY_WEEKS = 2
+NOTE_MAX_CHARS = 200  # uwaga do preferencji (bot i symulator)
 
 
 class Shift(Enum):

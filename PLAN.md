@@ -111,6 +111,14 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 - Bot korzysta wyłącznie z `cycle.py`, bez własnej logiki.
 - Funkcje cyklu są synchroniczne (solver do `SOLVER_TIME_LIMIT_S`): bot woła je przez `asyncio.to_thread`, każde wywołanie z własnym połączeniem do bazy.
 - **Testy:** budowanie klawiatury i parsowanie `callback_data` jako czyste funkcje. Bez prawdziwego API.
+- **Ustalenia (etap 6):**
+  - bot startuje w `lifespan` FastAPI (ta sama pętla, polling); zły token lub brak sieci = ostrzeżenie i tryb symulatora;
+  - siatka z „pędzlem” (wiersz mogę / wolę nie / nie mogę, klik w zmianę lub dzień, ponowny klik = ✅); stan w `callback_data` (pędzel + 14 cyfr); uwaga do 200 znaków w tabeli `note_drafts` (przetrwa restart). Mini App Telegrama odrzucona: wymaga publicznego HTTPS;
+  - panel woła bota przez `TelegramNotifier`, który zwraca raport wysyłki (komu nie dotarło i dlaczego);
+  - osoby bez Telegrama: lista „przekaż osobiście” po rozesłaniu;
+  - przycisk „Przypomnij” w panelu (ponowna siatka dla powiązanych bez odpowiedzi) i „Roześlij ponownie” (ta sama wersja, bez zmiany numeru);
+  - zdjęcia grafiku bez podpisu (poprawkę widać na obrazku); `/grafik` = bieżący tydzień, `/nastepny` = kolejny; w trakcie poprawki komunikat zamiast grafiku;
+  - bot obsługuje aktualizacje równolegle (solver po ostatniej odpowiedzi nie blokuje kliknięć).
 
 ## Etap 7: Domknięcie (~1 h)
 - Uruchomienie od zera na czystym klonie zgodnie z README.
