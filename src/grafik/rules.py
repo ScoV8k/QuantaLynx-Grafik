@@ -192,19 +192,29 @@ def _check_hours_limit(schedule: Schedule, emp: Employee) -> list[Violation]:
 
 
 def _check_hours_balance(schedule: Schedule, employees: list[Employee]) -> list[Violation]:
-    """Ostrzega o osobach z wyraźnie mniejszą liczbą godzin niż najbardziej obciążona.
+    """Równe godziny liczone względem limitu każdej osoby (decyzja: proporcjonalnie do etatu).
 
-    Osoby, które wyczerpały swój limit, nie są traktowane jako "pokrzywdzone".
+    Najbardziej obciążona osoba wyznacza wskaźnik godziny/limit. Ostrzegamy, gdy ktoś ma
+    o więcej niż HOURS_BALANCE_TOLERANCE godzin mniej, niż wynikałoby z tego wskaźnika
+    dla jego limitu. Osoby na własnym limicie nie są traktowane jako "pokrzywdzone".
     """
-    if not employees:
+    staff = [e for e in employees if e.weekly_hours_limit >= SHIFT_HOURS]
+    if not staff:
         return []
-    hours = {e.id: schedule.hours_of(e.id) for e in employees}
-    top = max(hours.values())
+    hours = {e.id: schedule.hours_of(e.id) for e in staff}
+    top_ratio = max(hours[e.id] / e.weekly_hours_limit for e in staff)
     out: list[Violation] = []
-    for e in employees:
+    for e in staff:
         h = hours[e.id]
-        if h < e.weekly_hours_limit and top - h > HOURS_BALANCE_TOLERANCE:
-            out.append(Violation(Rule.HOURS_BALANCE, f"{e.name}: {h} h, a najwięcej ma {top} h", e.id))
+        expected = min(e.weekly_hours_limit, top_ratio * e.weekly_hours_limit)
+        if h < e.weekly_hours_limit and expected - h > HOURS_BALANCE_TOLERANCE:
+            out.append(
+                Violation(
+                    Rule.HOURS_BALANCE,
+                    f"{e.name}: {h} h z {e.weekly_hours_limit} h limitu, przy obciążeniu innych ok. {round(expected)} h",
+                    e.id,
+                )
+            )
     return out
 
 
@@ -213,7 +223,7 @@ def _check_weekend_fairness(schedule: Schedule, employees: list[Employee], histo
     if not employees:
         return []
     totals = {
-        e.id: history.weekend_shift_counts.get(e.id, 0) + schedule.weekend_shifts_of(e.id) for e in employees
+        e.id: history.weekend_count(e.id) + schedule.weekend_shifts_of(e.id) for e in employees
     }
     low = min(totals.values())
     out: list[Violation] = []

@@ -78,8 +78,19 @@ class History:
 
     # pracownicy, którzy mieli zmianę 15-23 w ostatnią niedzielę poprzedniego tygodnia
     prev_sunday_evening: frozenset[int] = frozenset()
-    # liczba zmian weekendowych w ostatnich WEEKEND_HISTORY_WEEKS tygodniach
+    # liczba zmian weekendowych w ostatnich WEEKEND_HISTORY_WEEKS tygodniach.
+    # Pracownik z historią, ale bez weekendów, MUSI mieć wpis 0. Brak wpisu = nowa osoba.
     weekend_shift_counts: dict[int, int] = field(default_factory=dict)
+
+    def weekend_count(self, employee_id: int) -> int:
+        """Zmiany weekendowe z historii. Nowa osoba (brak wpisu) dostaje średnią zespołu,
+        żeby nie zaniżała minimum i nie dostawała wszystkich weekendów."""
+        if employee_id in self.weekend_shift_counts:
+            return self.weekend_shift_counts[employee_id]
+        if not self.weekend_shift_counts:
+            return 0
+        counts = self.weekend_shift_counts.values()
+        return round(sum(counts) / len(counts))
 
 
 @dataclass

@@ -28,6 +28,7 @@ Twarde:
 
 Miękkie: unikanie „wolę nie”, równe godziny, sprawiedliwy podział weekendów.
 Ustalenia: domyślny limit 40 h/tydz. (per pracownik), weekend = sobota + niedziela, sprawiedliwość weekendów liczona z 2 poprzednich tygodni + bieżącego.
+Równe godziny = proporcjonalnie do limitu osoby (nie bezwzględnie). Nowa osoba bez historii weekendów = średnia zespołu; osoba z historią bez weekendów musi mieć w `History` jawne 0.
 Brak odpowiedzi oznacza, że pracownik jest dostępny i dostaje znacznik w grafiku.
 
 ## Zasady pracy

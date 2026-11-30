@@ -9,8 +9,13 @@ Model:
 Cel (minimalizacja ważonej sumy kar, wagi od najważniejszej):
 1. niedobór obsady,
 2. przydział przy "wolę nie",
-3. odchylenie liczby zmian od celu proporcjonalnego do limitu godzin (równe godziny),
-4. maksymalna liczba zmian weekendowych (historia + bieżący tydzień) na osobę.
+3. równe godziny: suma kwadratów obciążenia (godziny / limit osoby). Kwadrat karze
+   rozrzut, więc wyrównuje godziny także przy niedoborze ludzi, a liczenie względem
+   limitu jest spójne z walidatorem (decyzja: proporcjonalnie do etatu),
+4. sprawiedliwe weekendy: suma kwadratów (historia + bieżący tydzień) na osobę.
+   Nowa osoba bez historii dostaje średnią zespołu (History.weekend_count).
+
+Domyślnie num_workers=1: wynik jest powtarzalny, a instancja jest mała (setne sekundy).
 """
 
 from __future__ import annotations
@@ -37,10 +42,15 @@ from grafik.domain import (
 DEFAULT_TIME_LIMIT_S = 10.0
 
 # Wagi celu. Niedobór musi dominować nad sumą wszystkich pozostałych kar.
-W_SHORTAGE = 100_000
-W_PREFER_NOT = 100
-W_HOURS_DEVIATION = 10
-W_WEEKEND_MAX = 30
+W_SHORTAGE = 10_000_000
+W_PREFER_NOT = 1_000
+W_HOURS = 1  # mnożone przez współczynnik osoby, patrz _hours_coef
+W_WEEKEND = 100
+# Przesunięcie jednej zmiany z osoby z 5 zmianami do osoby z 3 (limit 40 h) daje 2*100 = 200,
+# czyli mniej niż jedno "wolę nie" (1000): "wolę nie" ma pierwszeństwo przed wyrównaniem.
+
+NO_SOLUTION_TIMEOUT = "solver nie znalazł rozwiązania w limicie czasu"
+NO_SOLUTION_INFEASIBLE = "błąd modelu: brak dopuszczalnego rozwiązania"
 
 
 @dataclass
@@ -54,13 +64,19 @@ class SolveResult:
     def optimal(self) -> bool:
         return self.status == "OPTIMAL"
 
+    @property
+    def usable(self) -> bool:
+        """NO_SOLUTION daje pusty grafik z powodami, który przeszedłby blocking_violations().
+        Cykl musi sprawdzać to pole, zanim pozwoli zaakceptować grafik."""
+        return self.status != "NO_SOLUTION"
+
 
 def solve(
     employees: list[Employee],
     preferences: dict[int, Preferences],
     history: History | None = None,
     time_limit_s: float = DEFAULT_TIME_LIMIT_S,
-    num_workers: int = 8,
+    num_workers: int = 1,
 ) -> SolveResult:
     history = history or History()
     prefs = {e.id: preferences.get(e.id) or Preferences.no_response(e.id) for e in employees}
@@ -94,35 +110,31 @@ def solve(
         x[e.id, s] for e in employees for s in ALL_SLOTS if prefs[e.id].availability(s) is Availability.PREFER_NOT
     ]
 
-    hours_dev_terms = []
-    total_limit = sum(e.weekly_hours_limit for e in employees)
-    total_shifts = len(ALL_SLOTS) * STAFF_PER_SHIFT
+    n_shifts = {e.id: sum(x[e.id, s] for s in ALL_SLOTS) for e in employees}
+    hours_terms = []
     for e in employees:
-        if total_limit == 0:
-            break
-        # cel w "zmianach x100", żeby uniknąć ułamków
-        target = min(
-            round(100 * total_shifts * e.weekly_hours_limit / total_limit),
-            100 * (e.weekly_hours_limit // SHIFT_HOURS),
-        )
-        n_shifts = sum(x[e.id, s] for s in ALL_SLOTS)
-        dev = model.new_int_var(0, 100 * len(ALL_SLOTS), f"dev_{e.id}")
-        model.add_abs_equality(dev, 100 * n_shifts - target)
-        hours_dev_terms.append(dev)
+        if e.weekly_hours_limit < SHIFT_HOURS:
+            continue  # i tak nie może mieć żadnej zmiany
+        sq = model.new_int_var(0, DAYS_IN_WEEK**2, f"sq_{e.id}")
+        model.add_multiplication_equality(sq, [n_shifts[e.id], n_shifts[e.id]])
+        hours_terms.append(_hours_coef(e) * sq)
 
     weekend_slots = [s for s in ALL_SLOTS if s.is_weekend]
-    max_hist = max(history.weekend_shift_counts.values(), default=0)
-    weekend_max = model.new_int_var(0, max_hist + len(weekend_slots), "weekend_max")
+    weekend_terms = []
     for e in employees:
-        total = history.weekend_shift_counts.get(e.id, 0) + sum(x[e.id, s] for s in weekend_slots)
-        model.add(weekend_max >= total)
+        base = history.weekend_count(e.id)
+        hi = base + len(weekend_slots)
+        total = model.new_int_var(base, hi, f"wk_{e.id}")
+        model.add(total == base + sum(x[e.id, s] for s in weekend_slots))
+        sq = model.new_int_var(0, hi * hi, f"wksq_{e.id}")
+        model.add_multiplication_equality(sq, [total, total])
+        weekend_terms.append(sq)
 
-    # odchylenia godzin są w jednostkach 1/100 zmiany, więc pozostałe kary mnożymy przez 100
     model.minimize(
-        100 * W_SHORTAGE * sum(short.values())
-        + 100 * W_PREFER_NOT * sum(prefer_not_terms)
-        + W_HOURS_DEVIATION * sum(hours_dev_terms)
-        + 100 * W_WEEKEND_MAX * weekend_max
+        W_SHORTAGE * sum(short.values())
+        + W_PREFER_NOT * sum(prefer_not_terms)
+        + W_HOURS * sum(hours_terms)
+        + W_WEEKEND * sum(weekend_terms)
     )
 
     # --- rozwiązanie -----------------------------------------------------------
@@ -133,7 +145,7 @@ def solve(
     status = solver.solve(model)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        reason = "solver nie znalazł rozwiązania w limicie czasu"
+        reason = NO_SOLUTION_TIMEOUT if status == cp_model.UNKNOWN else NO_SOLUTION_INFEASIBLE
         return SolveResult(
             schedule=Schedule(assignments={}, empty_reasons={s: reason for s in ALL_SLOTS}),
             status="NO_SOLUTION",
@@ -145,7 +157,9 @@ def solve(
     schedule = Schedule(assignments=assignments)
     for s in ALL_SLOTS:
         if len(assignments[s]) < STAFF_PER_SHIFT:
-            schedule.empty_reasons[s] = explain_shortage(s, schedule, employees, prefs, history)
+            schedule.empty_reasons[s] = explain_shortage(
+                s, schedule, employees, prefs, history, timed_out=status != cp_model.OPTIMAL
+            )
 
     return SolveResult(
         schedule=schedule,
@@ -161,6 +175,7 @@ def explain_shortage(
     employees: list[Employee],
     prefs: dict[int, Preferences],
     history: History,
+    timed_out: bool = False,
 ) -> str:
     """Opisuje po polsku, dlaczego osoby spoza zmiany nie mogły jej objąć."""
     staffed = schedule.employees_on(slot)
@@ -168,7 +183,10 @@ def explain_shortage(
     for e in employees:
         if e.id in staffed:
             continue
-        reasons[_blocker(e, slot, schedule, prefs[e.id], history)] += 1
+        why = _blocker(e, slot, schedule, prefs[e.id], history)
+        if why == AVAILABLE_UNASSIGNED and timed_out:
+            why += " (limit czasu solvera)"
+        reasons[why] += 1
 
     head = f"obsada {len(staffed)}/{STAFF_PER_SHIFT}"
     if not employees:
@@ -177,20 +195,39 @@ def explain_shortage(
     return f"{head}: " + ", ".join(parts)
 
 
+AVAILABLE_UNASSIGNED = "dostępny, ale nieprzydzielony"
+
+
+def _hours_coef(e: Employee) -> int:
+    """Waga kwadratu liczby zmian: 100 * 40 / limit (dla 40 h = 100, dla 20 h = 200).
+
+    Minimum sumy n_i^2 / limit_i przy stałej liczbie zmian wypada dla n_i proporcjonalnych
+    do limit_i, czyli równego obciążenia względem etatu. (Waga 1/limit^2 dawałaby
+    n_i proporcjonalne do limit_i^2 i krzywdziła niepełne etaty.)"""
+    return round(100 * 40 / e.weekly_hours_limit)
+
+
 def _blocker(e: Employee, slot: Slot, schedule: Schedule, prefs: Preferences, history: History) -> str:
-    """Pierwszy powód, dla którego pracownik e nie może wejść na slot w danym grafiku."""
+    """Główny powód, dla którego pracownik e nie może wejść na slot w danym grafiku.
+
+    Najpierw przyczyny stałe (niezależne od reszty grafiku), potem te, które wynikają
+    z innych przydziałów tej osoby.
+    """
+    # stałe
     if prefs.availability(slot) is Availability.CANNOT:
         return "nie może"
+    if e.weekly_hours_limit < SHIFT_HOURS:
+        return "limit godzin poniżej jednej zmiany"
+    if slot == Slot(0, Shift.MORNING) and e.id in history.prev_sunday_evening:
+        return "odpoczynek po niedzielnej zmianie 15-23"
+    # zależne od grafiku
     own = set(schedule.slots_of(e.id))
     if any(s.day == slot.day for s in own):
         return "ma już zmianę tego dnia"
-    if slot.shift is Shift.MORNING:
-        if slot.day == 0 and e.id in history.prev_sunday_evening:
-            return "odpoczynek po niedzielnej zmianie 15-23"
-        if slot.day > 0 and Slot(slot.day - 1, Shift.EVENING) in own:
-            return "odpoczynek po zmianie 15-23"
+    if slot.shift is Shift.MORNING and slot.day > 0 and Slot(slot.day - 1, Shift.EVENING) in own:
+        return "odpoczynek po zmianie 15-23"
     if slot.shift is Shift.EVENING and slot.day < DAYS_IN_WEEK - 1 and Slot(slot.day + 1, Shift.MORNING) in own:
         return "następnego dnia ma zmianę 7-15"
     if (len(own) + 1) * SHIFT_HOURS > e.weekly_hours_limit:
         return "wyczerpany limit godzin"
-    return "dostępny, ale nieprzydzielony"
+    return AVAILABLE_UNASSIGNED

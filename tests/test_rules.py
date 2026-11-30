@@ -315,7 +315,7 @@ def test_weekend_fairness_ok_without_history(full_valid_schedule, employees, all
 def test_weekend_fairness_counts_history(full_valid_schedule, employees, all_can_preferences):
     # w bieżącym tygodniu wszyscy mają 1 zmianę weekendową, 7 ma 2;
     # w historii 1 miał 0, reszta 2 -> sumy: 1 -> 1, 7 -> 4, różnica 3 > tolerancja
-    history = History(weekend_shift_counts={e.id: 2 for e in employees if e.id != 1})
+    history = History(weekend_shift_counts={e.id: (0 if e.id == 1 else 2) for e in employees})
 
     fairness = of_rule(validate(full_valid_schedule, employees, all_can_preferences, history), Rule.WEEKEND_FAIRNESS)
 
@@ -324,17 +324,37 @@ def test_weekend_fairness_counts_history(full_valid_schedule, employees, all_can
 
 def test_weekend_fairness_within_tolerance_is_ok(full_valid_schedule, employees, all_can_preferences):
     # 1 ma sumę 1 + WEEKEND_TOLERANCE, najmniej to 1 -> różnica równa tolerancji
-    history = History(weekend_shift_counts={1: WEEKEND_TOLERANCE})
+    history = History(weekend_shift_counts={e.id: (WEEKEND_TOLERANCE if e.id == 1 else 0) for e in employees})
 
     assert of_rule(validate(full_valid_schedule, employees, all_can_preferences, history), Rule.WEEKEND_FAIRNESS) == []
 
 
 def test_weekend_fairness_over_tolerance_from_history(full_valid_schedule, employees, all_can_preferences):
-    history = History(weekend_shift_counts={1: WEEKEND_TOLERANCE + 1})
+    history = History(weekend_shift_counts={e.id: (WEEKEND_TOLERANCE + 1 if e.id == 1 else 0) for e in employees})
 
     fairness = of_rule(validate(full_valid_schedule, employees, all_can_preferences, history), Rule.WEEKEND_FAIRNESS)
 
     assert [v.employee_id for v in fairness] == [1]
+
+
+def test_new_employee_without_history_gets_team_average(full_valid_schedule, employees, all_can_preferences):
+    # 7 jest nowy (brak wpisu) -> liczony jako średnia zespołu (4), więc nie zaniża minimum
+    history = History(weekend_shift_counts={e.id: 4 for e in employees if e.id != 7})
+
+    assert history.weekend_count(7) == 4
+    assert of_rule(validate(full_valid_schedule, employees, all_can_preferences, history), Rule.WEEKEND_FAIRNESS) == []
+
+
+def test_hours_balance_is_relative_to_each_limit(full_valid_schedule, all_can_preferences):
+    # osoba 1 ma limit 16 h; przy rotacji wszyscy mają 32 h z 40 (80%), więc 1 nie może dostać 32 h.
+    # Zabieramy jej zmiany do 8 h: 80% z 16 h to 12.8 h, brakuje 4.8 h <= tolerancji -> bez ostrzeżenia
+    emps = make_employees(limits={1: 16})
+    for slot in full_valid_schedule.slots_of(1)[1:]:
+        replace_in_slot(full_valid_schedule, slot, 1, 99)
+
+    violations = of_rule(validate(full_valid_schedule, emps, all_can_preferences), Rule.HOURS_BALANCE)
+
+    assert [v.employee_id for v in violations if v.employee_id == 1] == []
 
 
 # --- 5. severity --------------------------------------------------------------

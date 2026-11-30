@@ -68,6 +68,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
   - `edit_assignment()`, które zwraca ostrzeżenia z `rules`,
   - `publish()`.
 - Budowanie `History` z bazy: `prev_sunday_evening` tylko gdy poprzedni tydzień jest bezpośrednio przyległy; nowy pracownik bez historii nie może zaniżać minimum weekendów (do ustalenia: normalizacja po liczbie tygodni). Uwagi z review etapu 1.
+- Cykl przed akceptacją sprawdza `SolveResult.usable` (NO_SOLUTION daje pusty grafik, który przechodzi `blocking_violations`). Limit czasu solvera z `.env` (`SOLVER_TIME_LIMIT_S`).
 - Seed z fikcyjnymi pracownikami i jednym historycznym tygodniem.
 - **Testy:** przejścia stanów, jednorazowość preferencji, auto-generowanie, historia trafiająca do solvera. Baza w `tmp_path`.
 

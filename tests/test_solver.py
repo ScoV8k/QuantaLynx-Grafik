@@ -292,3 +292,54 @@ def test_timeout_reason_mentions_time_limit():
     for s in ALL_SLOTS:
         assert "czasu" in result.schedule.empty_reasons[s]
     assert blocking(result, emps) == []
+
+
+# --- C. testy dopisane przy poprawkach po review -------------------------------
+
+
+def test_hours_proportional_to_mixed_limits():
+    # 3 x 20 h, 3 x 30 h, 3 x 40 h: obciążenie względem limitu ma być podobne
+    emps = make_employees(9, limits={1: 20, 2: 20, 3: 20, 4: 30, 5: 30, 6: 30})
+    result = run(emps)
+
+    assert_fully_staffed(result.schedule)
+    assert blocking(result, emps) == []
+    assert Rule.HOURS_BALANCE not in soft_rules(result, emps)
+    ratios = [result.schedule.hours_of(e.id) / e.weekly_hours_limit for e in emps]
+    assert max(ratios) - min(ratios) <= 0.4, f"obciążenia: {ratios}"
+
+
+def test_new_employee_without_history_does_not_take_all_weekends():
+    # 1..7 mają po 2 weekendy w historii, 8 jest nowy -> liczony jak średnia (2)
+    emps = make_employees(8)
+    history = History(weekend_shift_counts={e.id: 2 for e in emps if e.id != 8})
+    result = run(emps, history=history)
+
+    assert blocking(result, emps, {}, history) == []
+    assert result.schedule.weekend_shifts_of(8) <= 2
+    assert Rule.WEEKEND_FAIRNESS not in soft_rules(result, emps, {}, history)
+
+
+def test_prefer_not_beats_small_hours_imbalance():
+    # 8 osób; osoba 1 ma "wolę nie" na wszystkim -> nie dostaje żadnej zmiany,
+    # mimo że wyrównanie godzin "chciałoby" ją obciążyć (pozostali 7 obsadzi 28 miejsc)
+    emps = make_employees(8)
+    prefs = {1: everywhere(1, Availability.PREFER_NOT)}
+    result = run(emps, prefs)
+
+    assert_fully_staffed(result.schedule)
+    assert result.schedule.hours_of(1) == 0
+
+
+def test_infeasible_model_reason_differs_from_timeout():
+    emps = [Employee(1, "Ujemny Limit", -8)]
+    result = run(emps)
+
+    assert result.status == "NO_SOLUTION"
+    assert not result.usable
+    assert all("czasu" not in r for r in result.schedule.empty_reasons.values())
+
+
+def test_usable_flag_true_for_real_solution():
+    emps = make_employees(8)
+    assert run(emps).usable
