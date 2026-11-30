@@ -10,6 +10,13 @@ Każdy etap kończy się tak:
 
 ---
 
+## Ustalenia
+- Limit godzin: 40 h/tydz. domyślnie, ustawiany per pracownik.
+- Weekend: sobota + niedziela.
+- Sprawiedliwość weekendów: 2 poprzednie tygodnie z historii (seed wczytuje 2 przykładowe tygodnie).
+- Siatka w bocie: kliknięcie przełącza mogę → wolę nie → nie mogę.
+- Plan nie jest sztywny: odstępstwa są dozwolone, ale zgłaszane użytkownikowi.
+
 ## Etap 0: Szkielet ✅
 uv, zależności, struktura, CLAUDE.md, subagenci.
 

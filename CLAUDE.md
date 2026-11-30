@@ -27,6 +27,7 @@ Twarde:
 5. 2 osoby na zmianie, a jeśli się nie da, zmiana pusta z powodem.
 
 Miękkie: unikanie „wolę nie”, równe godziny, sprawiedliwy podział weekendów.
+Ustalenia: domyślny limit 40 h/tydz. (per pracownik), weekend = sobota + niedziela, sprawiedliwość weekendów liczona z 2 poprzednich tygodni + bieżącego.
 Brak odpowiedzi oznacza, że pracownik jest dostępny i dostaje znacznik w grafiku.
 
 ## Zasady pracy
@@ -36,6 +37,7 @@ Brak odpowiedzi oznacza, że pracownik jest dostępny i dostaje znacznik w grafi
 - Aplikacja musi działać bez tokenu Telegrama (tryb symulatora).
 - Nowa zależność tylko z jednozdaniowym uzasadnieniem.
 - Gdy wymaganie jest niejasne, pytaj, zamiast zgadywać.
+- Trzymamy się [PLAN.md](PLAN.md), ale wolno od niego odejść, gdy implementacja tego wymaga. Wtedy jawnie poinformuj użytkownika, co i dlaczego się zmieniło.
 
 ## Testy
 - Priorytet: solver > rules > cycle. Bot i UI testujemy tylko smoke testami.
