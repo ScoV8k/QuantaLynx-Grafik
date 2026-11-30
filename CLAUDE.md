@@ -31,7 +31,8 @@ Ustalenia: domyślny limit 40 h/tydz. (per pracownik), weekend = sobota + niedzi
 Brak odpowiedzi oznacza, że pracownik jest dostępny i dostaje znacznik w grafiku.
 
 ## Zasady pracy
-- Małe kroki. Commit po każdym działającym kroku. Nigdy nie squashować.
+- Małe kroki, ale commit obejmuje spójną, działającą całość (np. moduł + testy, poprawki po review). Drobiazgi (jedna linia w .gitignore, literówka) dołączaj do najbliższego sensownego commita, nie commituj ich osobno. Nigdy nie squashować.
+- Wiadomości commitów po angielsku (tryb rozkazujący, np. "Add solver timeout").
 - **README.md piszę sam.** Nie edytuj go bez wyraźnej prośby.
 - Tylko fikcyjne nazwiska i dane.
 - Aplikacja musi działać bez tokenu Telegrama (tryb symulatora).
@@ -41,7 +42,7 @@ Brak odpowiedzi oznacza, że pracownik jest dostępny i dostaje znacznik w grafi
 
 ## Testy
 - Priorytet: solver > rules > cycle. Bot i UI testujemy tylko smoke testami.
-- Każdy wynik solvera w testach weryfikujemy przez `rules.py`, a nie przez logikę solvera.
+- Każdy wynik solvera w testach weryfikujemy przez `rules.blocking_violations()` (musi być pusta), a nie przez logikę solvera. Niedobór obsady z powodem jest widoczny, ale nie blokuje.
 - Każda reguła twarda ma osobny test. Do tego przypadki brzegowe: nikt nie odpowiedział, za mało ludzi, przełom tygodni.
 - Testy deterministyczne i szybkie. Solver w testach ma krótki limit czasu.
 
