@@ -6,8 +6,6 @@
   <div class="head__actions">
     {% if telegram %}
       <span class="small muted">Wyślij wszystkim link do bota – każdy wybierze swoje nazwisko, a Ty potwierdzisz.</span>
-    {% else %}
-      <span class="small muted">Bot nie jest skonfigurowany (brak TELEGRAM_BOT_TOKEN) – preferencje wpisuje się w symulatorze.</span>
     {% endif %}
   </div>
 </section>
@@ -54,7 +52,7 @@
               {% endif %}
             </td>
             <td class="right">
-              <form method="post" action="/pracownicy/{{ e.id }}/dezaktywuj" data-confirm="Dezaktywować: {{ e.name }}? Zniknie z nowych grafików, ale zostanie w historii.">
+              <form method="post" action="/pracownicy/{{ e.id }}/dezaktywuj" data-confirm-title="Dezaktywować: {{ e.name }}?" data-confirm="Osoba zniknie z nowych grafików, ale zostanie w historii." data-confirm-ok="Dezaktywuj">
                 <button class="btn btn--ghost btn--sm" type="submit">Dezaktywuj</button>
               </form>
             </td>

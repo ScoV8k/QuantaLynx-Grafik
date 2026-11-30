@@ -348,3 +348,23 @@ def test_past_draft_week_says_it_passed(demo, db_path):
     conn.close()
     html = client.get(f"/tydzien?od={(PLANNED - timedelta(days=28)).isoformat()}").text
     assert "minął bez grafiku" in html
+
+
+def test_plan_next_week_button_after_publish(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    assert "Zaplanuj kolejny tydzień" not in client.get("/tydzien").text
+    client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}, headers=HX)
+    assert "Zaplanuj kolejny tydzień" in client.get("/tydzien").text
+
+    r = client.post(f"/tydzien/{week_id}/kolejny")
+    nxt = PLANNED + timedelta(days=7)
+    assert r.status_code == 200 and str(nxt.day) in r.text
+    assert "Rozpocznij zbieranie" in client.get("/tydzien").text  # domyślnie otwiera nowy tydzień
+
+    conn = db.connect(db_path)
+    new_week = db.get_week(conn, nxt)
+    conn.close()
+    client.post(f"/tydzien/{new_week.id}/start")
+    for emp_id in ids:
+        r = client.post("/symulator", data={"employee": str(emp_id)})
+    assert status(db_path, new_week.id) is WeekStatus.GENERATED

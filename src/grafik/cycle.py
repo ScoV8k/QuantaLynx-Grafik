@@ -108,8 +108,30 @@ def _require(week: db.Week, allowed: set[WeekStatus], message: str) -> None:
 
 
 def planned_week(conn: sqlite3.Connection, today: date | None = None) -> db.Week:
-    """Tydzień, który teraz planujemy (najbliższy poniedziałek)."""
+    """Najbliższy tydzień do zaplanowania (od najbliższego poniedziałku)."""
     return db.get_or_create_week(conn, upcoming_week_start(today or db._today()))
+
+
+def working_week(conn: sqlite3.Connection, today: date | None = None) -> db.Week:
+    """Tydzień, nad którym menadżerka teraz pracuje: najwcześniejszy nierozesłany od najbliższego
+    poniedziałku wzwyż. Gdy wszystkie są rozesłane – ostatni z nich (stamtąd tworzy się kolejny)."""
+    planned = planned_week(conn, today)
+    weeks = db.weeks_from(conn, planned.week_start)
+    return next((w for w in weeks if w.status is not WeekStatus.PUBLISHED), weeks[-1])
+
+
+def can_plan_next(conn: sqlite3.Connection, week: db.Week, today: date | None = None) -> bool:
+    nxt = db.get_week(conn, week.week_start + timedelta(days=7))
+    return week.status is WeekStatus.PUBLISHED and not _is_past(week, today) and nxt is None
+
+
+def plan_next_week(conn: sqlite3.Connection, week_id: int) -> db.Week:
+    """Po rozesłaniu grafiku można od razu zacząć kolejny tydzień (nowy tydzień w stanie DRAFT)."""
+    week = _week(conn, week_id)
+    if _is_past(week):
+        raise CycleError("Ten tydzień już minął")
+    _require(week, {WeekStatus.PUBLISHED}, "Kolejny tydzień można zaplanować dopiero po rozesłaniu grafiku")
+    return db.get_or_create_week(conn, week.week_start + timedelta(days=7))
 
 
 # --- zbieranie preferencji -------------------------------------------------------

@@ -31,7 +31,7 @@
   </nav>
 
   {% if selected %}
-  <form class="card card__pad stack" method="post" action="/symulator" data-confirm="Wysłać preferencje za: {{ selected_name }}? Później nie da się ich zmienić.">
+  <form class="card card__pad stack" method="post" action="/symulator" data-confirm-title="Wysłać preferencje za: {{ selected_name }}?" data-confirm="Preferencje wysyła się raz – później nie da się ich zmienić." data-confirm-ok="Wyślij">
     <input type="hidden" name="employee" value="{{ selected }}">
     <div class="row-between">
       <h2>{{ selected_name }} · {{ label }}</h2>

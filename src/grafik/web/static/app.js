@@ -57,9 +57,37 @@
     }
   });
 
+  // Potwierdzenia w okienku panelu (zamiast window.confirm). Bez JS formularz wysyła się od razu.
+  function askConfirm(form) {
+    const el = overlay();
+    if (!el) return;
+    opener = document.activeElement;
+    el.innerHTML =
+      '<div class="backdrop" data-close></div>' +
+      '<div class="modal modal--confirm" role="alertdialog" aria-modal="true" aria-labelledby="cf-title" aria-describedby="cf-msg">' +
+      '<div class="modal__head"><h2 id="cf-title"></h2><p id="cf-msg" class="muted"></p></div>' +
+      '<div class="modal__foot"><button type="button" class="btn" data-close>Anuluj</button>' +
+      '<button type="button" class="btn btn--primary" data-confirm-ok></button></div></div>';
+    // treść przez textContent: nazwiska i komunikaty nie są interpretowane jako HTML
+    el.querySelector("#cf-title").textContent = form.getAttribute("data-confirm-title") || "Na pewno?";
+    el.querySelector("#cf-msg").textContent = form.getAttribute("data-confirm");
+    const ok = el.querySelector("[data-confirm-ok]");
+    ok.textContent = form.getAttribute("data-confirm-ok") || "Potwierdź";
+    ok.addEventListener("click", function () {
+      el.innerHTML = "";
+      opener = null;
+      form.dataset.confirmed = "1";
+      if (form.requestSubmit) form.requestSubmit(); else form.submit();
+    });
+    ok.focus();
+  }
+
   document.addEventListener("submit", function (ev) {
-    const msg = ev.target.getAttribute("data-confirm");
-    if (msg && !window.confirm(msg)) ev.preventDefault();
+    const form = ev.target;
+    if (!form.hasAttribute("data-confirm")) return;
+    if (form.dataset.confirmed === "1") { delete form.dataset.confirmed; return; }
+    ev.preventDefault();
+    askConfirm(form);
   }, true);
 
   document.addEventListener("change", function (ev) {

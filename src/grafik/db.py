@@ -392,6 +392,12 @@ def get_week(conn: sqlite3.Connection, week_start: date) -> Week | None:
     return _week(row) if row else None
 
 
+def weeks_from(conn: sqlite3.Connection, start: date) -> list[Week]:
+    """Tygodnie zaczynające się w `start` lub później, od najwcześniejszego."""
+    rows = conn.execute("SELECT * FROM weeks WHERE week_start >= ? ORDER BY week_start", (start.isoformat(),))
+    return [_week(r) for r in rows]
+
+
 def get_week_by_id(conn: sqlite3.Connection, week_id: int) -> Week:
     row = conn.execute("SELECT * FROM weeks WHERE id = ?", (week_id,)).fetchone()
     if row is None:

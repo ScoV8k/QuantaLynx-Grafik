@@ -133,22 +133,26 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
     def week_page(request: Request, od: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
         planned = upcoming_week_start(db._today())
         try:
-            start = date.fromisoformat(od) if od else planned
+            start = date.fromisoformat(od) if od else None
         except ValueError:
-            start = planned
+            start = None
+        if start is None:
+            start = cycle.working_week(conn).week_start
         start -= timedelta(days=start.weekday())
         week = db.get_week(conn, start)
         if week is None and start == planned:
             week = cycle.planned_week(conn)
-        prev_start = start - timedelta(days=7)
+        prev_start, next_start = start - timedelta(days=7), start + timedelta(days=7)
         ctx = {
             "nav": "week",
             "start": start,
             "label": views.week_label(start),
             "days": views.day_headers(start),
             "prev": prev_start.isoformat() if db.get_week(conn, prev_start) else None,
-            "next": (start + timedelta(days=7)).isoformat() if start < planned else None,
+            "next": next_start.isoformat() if start < planned or db.get_week(conn, next_start) else None,
             "week": week,
+            "can_plan_next": week is not None and cycle.can_plan_next(conn, week),
+            "next_label": views.week_label(next_start),
         }
         if week is None:
             return _render(request, "week.html", **ctx)
@@ -178,6 +182,17 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
                if recipients and request.app.state.telegram_active
                else "Zbieranie rozpoczęte – preferencje można wpisać w symulatorze")
         return _back(_week_url(week), ok=msg)
+
+    @app.post("/tydzien/{week_id}/kolejny")
+    def plan_next(week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        try:
+            nxt = cycle.plan_next_week(conn, week_id)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        return _back(_week_url(nxt), ok=f"Utworzono tydzień {views.week_label(nxt.week_start)}")
 
     @app.post("/tydzien/{week_id}/zamknij")
     def close_and_generate(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
@@ -291,7 +306,7 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
 
     @app.get("/symulator", response_class=HTMLResponse)
     def simulator(request: Request, osoba: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
-        week = cycle.planned_week(conn)
+        week = cycle.working_week(conn)
         employees = db.list_employees(conn)
         prefs = db.load_preferences(conn, week.id)
         open_ids = [e.id for e in employees if e.id not in prefs]
@@ -309,7 +324,7 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
     @app.post("/symulator")
     async def simulator_submit(request: Request, conn: sqlite3.Connection = Conn) -> Response:
         form = await request.form()
-        week = await run_in_threadpool(cycle.planned_week, conn)
+        week = await run_in_threadpool(cycle.working_week, conn)
         employee_id = _int(form.get("employee"))
         if employee_id is None:
             return _back("/symulator", err="Wybierz pracownika")

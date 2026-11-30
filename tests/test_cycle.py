@@ -735,3 +735,38 @@ def test_schema_migrates_v1_weeks_table(db_path):
     migrated = db.connect(db_path)
     assert db.get_week(migrated, WEEK).schedule_revision == 0
     assert migrated.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+
+
+# --- planowanie kolejnego tygodnia po rozesłaniu ----------------------------------------
+
+
+def test_plan_next_week_only_after_publish(conn, week, ids):
+    with pytest.raises(CycleError, match="po rozesłaniu"):
+        cycle.plan_next_week(conn, week.id)
+    to_published(conn, week.id)
+
+    nxt = cycle.plan_next_week(conn, week.id)
+
+    assert nxt.week_start == WEEK + timedelta(days=7)
+    assert nxt.status is WeekStatus.DRAFT
+    assert cycle.can_plan_next(conn, db.get_week_by_id(conn, week.id)) is False  # już istnieje
+
+
+def test_working_week_moves_to_next_unpublished(conn, week, ids):
+    assert cycle.working_week(conn).id == week.id
+    to_published(conn, week.id)
+    assert cycle.working_week(conn).id == week.id  # wszystko rozesłane: zostaje ostatni
+
+    nxt = cycle.plan_next_week(conn, week.id)
+
+    assert cycle.working_week(conn).id == nxt.id
+
+
+def test_next_week_can_be_generated_with_history_of_published_week(conn, week, ids):
+    to_published(conn, week.id)
+    nxt = cycle.plan_next_week(conn, week.id)
+    to_generated(conn, nxt.id)
+
+    sunday_evening = db.load_schedule(conn, week.id).employees_on(Slot(6, Shift.EVENING))
+    monday_morning = db.load_schedule(conn, nxt.id).employees_on(MON_M)
+    assert not set(sunday_evening) & set(monday_morning)

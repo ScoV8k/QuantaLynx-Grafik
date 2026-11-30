@@ -72,6 +72,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
   - `publish` (GENERATED lub PUBLISHED z `needs_resend`; przy naruszeniach blokujących wymaga potwierdzenia; zwraca odbiorców i wersję).
 - Generowanie: blokada, gdy poprzedni tydzień istnieje, nie jest PUBLISHED i jeszcze trwa (nie minął). Miniony nieopublikowany tydzień jest zablokowany na stałe (nie da się go już opublikować), liczy się jak pusty (brak historii) i NIE blokuje kolejnego tygodnia; solver poza transakcją; `usable=False` → nic nie zapisujemy, tydzień zostaje w COLLECTING; zapis grafiku + zmiana statusu atomowo i tylko jeśli stan się nie zmienił (dwie jednoczesne ostatnie odpowiedzi nie generują dwa razy).
 - Brak ponownego otwierania zbierania (spóźnione osoby = ręczna poprawka).
+- Po rozesłaniu grafiku można od razu zaplanować kolejny tydzień (`plan_next_week`); panel i symulator pracują na najbliższym nierozesłanym tygodniu (`working_week`).
 - `week_overview`: status, wersja, kto odpowiedział, uwagi, grafik, naruszenia, godziny i weekendy, dostępne akcje.
 - `config.py`: `Settings` z `.env` (`DATABASE_PATH`, `SOLVER_TIME_LIMIT_S`, `TELEGRAM_BOT_TOKEN`).
 - **Testy:** tabela przejść, preferencje, auto-generowanie (także podwójne), poprzedni tydzień, solver bez rozwiązania, edycja i publikacja z potwierdzeniem, scenariusz end-to-end przez dwa tygodnie.

@@ -33,7 +33,7 @@
 
   <div class="head__actions">
     {% if 'regenerate' in actions %}
-      <form method="post" action="/tydzien/{{ week.id }}/uloz-ponownie" data-confirm="Ułożyć grafik od nowa? Ręczne poprawki zostaną nadpisane.">
+      <form method="post" action="/tydzien/{{ week.id }}/uloz-ponownie" data-confirm-title="Ułożyć grafik od nowa?" data-confirm="Ręczne poprawki zostaną nadpisane nowym grafikiem z solvera." data-confirm-ok="Ułóż ponownie">
         <button class="btn" type="submit">Ułóż ponownie</button>
       </form>
     {% endif %}
@@ -43,8 +43,16 @@
       </form>
     {% endif %}
     {% if 'close_and_generate' in actions %}
-      <form method="post" action="/tydzien/{{ week.id }}/zamknij" {% if ov.missing %}data-confirm="Nie odpowiedziało {{ ov.missing|length }} os. – będą traktowane jako dostępne. Ułożyć grafik?"{% endif %}>
+      <form method="post" action="/tydzien/{{ week.id }}/zamknij" {% if ov.missing %}data-confirm-title="Zamknąć zbieranie?" data-confirm="Preferencji nie wysłało {{ ov.missing|length }} os. – grafik założy, że mogą pracować każdego dnia." data-confirm-ok="Ułóż grafik"{% endif %}>
         <button class="btn btn--primary" type="submit">Zamknij zbieranie i ułóż grafik</button>
+      </form>
+    {% endif %}
+    {% if can_plan_next %}
+      <form method="post" action="/tydzien/{{ week.id }}/kolejny">
+        <button class="btn {% if 'publish' not in actions %}btn--primary{% endif %}" type="submit">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          Zaplanuj kolejny tydzień
+        </button>
       </form>
     {% endif %}
     {% if 'publish' in actions %}
@@ -160,7 +168,7 @@
             <tr>
               <th scope="row" class="sched__name">
                 <span class="sched__person">{{ r.employee.name }}</span>
-                {% if r.no_response %}<span class="sched__sub">brak odpowiedzi – traktowany jako dostępny</span>{% endif %}
+                {% if r.no_response %}<span class="sched__sub">brak preferencji</span>{% endif %}
               </th>
               {% for day_cells in r.cells %}
                 {% set d = days[loop.index0] %}
@@ -220,7 +228,7 @@
     {% if editable %}<span>Kliknij zmianę lub obsadę, aby ją zmienić.</span>{% endif %}
   </div>
 
-  {% if sched.hard or sched.soft or sched.understaffed or ov.missing %}
+  {% if sched.hard or sched.soft or sched.understaffed %}
   <section class="card card__pad stack-s" aria-label="Do sprawdzenia">
     <h2>Do sprawdzenia</h2>
     <ul class="issues">
@@ -232,9 +240,6 @@
       {% endfor %}
       {% for msg in sched.soft %}
         <li class="issues__item issues__item--warn">{{ msg }}</li>
-      {% endfor %}
-      {% for emp_id in ov.missing %}
-        <li class="issues__item">{{ names[emp_id] }} nie wysłał(a) preferencji – grafik zakłada, że może każdego dnia.</li>
       {% endfor %}
     </ul>
   </section>
