@@ -66,6 +66,8 @@ class Violation:
     message: str
     employee_id: int | None = None
     slot: Slot | None = None
+    # niedobór obsady z podanym powodem: nadal widoczny w panelu, ale nie blokuje grafiku
+    justified: bool = False
 
     @property
     def severity(self) -> Severity:
@@ -103,6 +105,14 @@ def hard_violations(violations: list[Violation]) -> list[Violation]:
     return [v for v in violations if v.severity is Severity.HARD]
 
 
+def blocking_violations(violations: list[Violation]) -> list[Violation]:
+    """Naruszenia twarde bez uzasadnienia. Pusta lista = grafik zgodny z regułami twardymi.
+
+    Jedyne miejsce, które decyduje, co blokuje grafik (testy solvera, akceptacja w cyklu).
+    """
+    return [v for v in hard_violations(violations) if not v.justified]
+
+
 # --- reguły twarde ---------------------------------------------------------
 
 
@@ -113,14 +123,20 @@ def _check_unknown_and_staffing(schedule: Schedule, by_id: dict[int, Employee]) 
         for emp_id in ids:
             if emp_id not in by_id:
                 out.append(Violation(Rule.UNKNOWN_EMPLOYEE, f"{slot.label()}: nieznany pracownik #{emp_id}", emp_id, slot))
-        unique = set(ids)
-        if len(unique) != len(ids):
+        unique = {i for i in ids if i in by_id}  # nieznane osoby nie liczą się do obsady
+        if len(set(ids)) != len(ids):
             out.append(Violation(Rule.OVERSTAFFED, f"{slot.label()}: ta sama osoba wpisana dwa razy", None, slot))
         if len(unique) < STAFF_PER_SHIFT:
             reason = schedule.empty_reasons.get(slot)
             suffix = f" (powód: {reason})" if reason else ""
             out.append(
-                Violation(Rule.UNDERSTAFFED, f"{slot.label()}: {len(unique)}/{STAFF_PER_SHIFT} osób{suffix}", None, slot)
+                Violation(
+                    Rule.UNDERSTAFFED,
+                    f"{slot.label()}: {len(unique)}/{STAFF_PER_SHIFT} osób{suffix}",
+                    None,
+                    slot,
+                    justified=bool(reason and reason.strip()),
+                )
             )
         elif len(unique) > STAFF_PER_SHIFT:
             out.append(Violation(Rule.OVERSTAFFED, f"{slot.label()}: {len(unique)}/{STAFF_PER_SHIFT} osób", None, slot))
