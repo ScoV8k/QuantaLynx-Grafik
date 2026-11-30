@@ -1,0 +1,385 @@
+"""Panel menadżerki (FastAPI + Jinja2 + HTMX). Trasy są cienkie: logika procesu jest w cycle.py."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from datetime import date, timedelta
+from pathlib import Path
+from urllib.parse import urlencode
+
+from fastapi import Depends, FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
+
+from grafik import cycle, db
+from grafik.config import Settings
+from grafik.domain import ALL_SLOTS, Availability, Preferences, Shift, Slot, WeekStatus, upcoming_week_start
+from grafik.web import views
+
+HERE = Path(__file__).parent
+templates = Jinja2Templates(directory=HERE / "templates")
+
+
+def create_app(settings: Settings) -> FastAPI:
+    app = FastAPI(title="Grafik", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.settings = settings
+    app.state.telegram_active = False  # ustawi bot (etap 6), gdy faktycznie działa
+    app.state.on_publish = None  # bot podpina tu wysyłkę grafiku
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+
+    @app.middleware("http")
+    async def reject_cross_site_posts(request: Request, call_next):
+        """Ochrona przed CSRF: zmiany stanu tylko z samego panelu.
+
+        Bez tego dowolna strona otwarta w tej samej przeglądarce mogłaby wysłać formularz
+        (np. opublikować grafik). Przeglądarki dodają Sec-Fetch-Site / Origin do POST-ów.
+        """
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
+            return PlainTextResponse("Odrzucono żądanie spoza panelu.", status_code=403)
+        return await call_next(request)
+
+    _routes(app)
+    return app
+
+
+def _same_origin(request: Request) -> bool:
+    site = request.headers.get("sec-fetch-site")
+    if site is not None:
+        return site in ("same-origin", "none")
+    origin = request.headers.get("origin")
+    if origin is not None:
+        host = request.headers.get("host", "")
+        return origin.split("://", 1)[-1] == host
+    return True  # brak obu nagłówków: nie przeglądarka (np. curl, testy) – nie da się tak zrobić CSRF
+
+
+# --- pomocnicze ------------------------------------------------------------------
+
+
+def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
+    conn = db.connect(request.app.state.settings.database_path, check_same_thread=False)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+Conn = Depends(get_conn)
+
+
+def _render(request: Request, name: str, **ctx) -> HTMLResponse:
+    ctx.setdefault("ok", request.query_params.get("ok"))
+    ctx.setdefault("err", request.query_params.get("err"))
+    return templates.TemplateResponse(request, name, {"telegram": request.app.state.telegram_active, **ctx})
+
+
+def _back(url: str, ok: str | None = None, err: str | None = None, htmx: bool = False) -> Response:
+    """Po akcji wracamy na stronę z komunikatem (PRG). Dla HTMX: przeładowanie przez HX-Redirect."""
+    params = {k: v for k, v in (("ok", ok), ("err", err)) if v}
+    sep = "&" if "?" in url else "?"
+    target = url + (sep + urlencode(params) if params else "")
+    if htmx:
+        return Response(status_code=204, headers={"HX-Redirect": target})
+    return RedirectResponse(target, status_code=303)
+
+
+def _week_url(week: db.Week) -> str:
+    return f"/tydzien?od={week.week_start.isoformat()}"
+
+
+def _week_or_404(conn: sqlite3.Connection, week_id: int) -> db.Week:
+    try:
+        return db.get_week_by_id(conn, week_id)
+    except KeyError:
+        return None  # type: ignore[return-value]
+
+
+def _slot(day: int, shift: str) -> Slot | None:
+    try:
+        return Slot(day, Shift[shift.upper()])
+    except (KeyError, ValueError):
+        return None
+
+
+def _is_htmx(request: Request) -> bool:
+    return request.headers.get("HX-Request") == "true"
+
+
+def _int(value: object) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _names(conn: sqlite3.Connection) -> dict[int, str]:
+    return {e.id: e.name for e in db.list_employees(conn, active_only=False)}
+
+
+# --- trasy -----------------------------------------------------------------------
+
+
+def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepiej w jednym miejscu
+    @app.get("/")
+    def home() -> Response:
+        return RedirectResponse("/tydzien", status_code=303)
+
+    # ---- tydzień ----
+
+    @app.get("/tydzien", response_class=HTMLResponse)
+    def week_page(request: Request, od: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
+        planned = upcoming_week_start(db._today())
+        try:
+            start = date.fromisoformat(od) if od else planned
+        except ValueError:
+            start = planned
+        start -= timedelta(days=start.weekday())
+        week = db.get_week(conn, start)
+        if week is None and start == planned:
+            week = cycle.planned_week(conn)
+        prev_start = start - timedelta(days=7)
+        ctx = {
+            "nav": "week",
+            "start": start,
+            "label": views.week_label(start),
+            "days": views.day_headers(start),
+            "prev": prev_start.isoformat() if db.get_week(conn, prev_start) else None,
+            "next": (start + timedelta(days=7)).isoformat() if start < planned else None,
+            "week": week,
+        }
+        if week is None:
+            return _render(request, "week.html", **ctx)
+        ov = cycle.week_overview(conn, week.id)
+        names = _names(conn)
+        ctx.update(
+            ov=ov,
+            steps=views.stepper(week.status),
+            sched=views.schedule_view(ov, names),
+            past=start + timedelta(days=7) <= db._today(),
+            linked=set(db.telegram_chat_ids(conn)),
+            names=names,
+        )
+        return _render(request, "week.html", **ctx)
+
+    @app.post("/tydzien/{week_id}/start")
+    def start_collecting(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        try:
+            recipients = cycle.start_collecting(conn, week_id)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        # wysyłkę siatki podepnie bot w etapie 6
+        msg = (f"Zbieranie rozpoczęte – siatkę dostanie {len(recipients)} os. przez Telegram"
+               if recipients and request.app.state.telegram_active
+               else "Zbieranie rozpoczęte – preferencje można wpisać w symulatorze")
+        return _back(_week_url(week), ok=msg)
+
+    @app.post("/tydzien/{week_id}/zamknij")
+    def close_and_generate(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        try:
+            out = cycle.close_and_generate(conn, week_id, request.app.state.settings)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        return _back(_week_url(week), ok=out.message) if out.generated else _back(_week_url(week), err=out.message)
+
+    @app.post("/tydzien/{week_id}/uloz-ponownie")
+    def regenerate(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        try:
+            out = cycle.regenerate(conn, week_id, request.app.state.settings, confirm=True)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        return _back(_week_url(week), ok="Grafik ułożony od nowa" if out.generated else None,
+                     err=None if out.generated else out.message)
+
+    # ---- edycja zmiany (panel boczny) ----
+
+    @app.get("/tydzien/{week_id}/zmiana/{day}/{shift}", response_class=HTMLResponse)
+    def edit_form(request: Request, week_id: int, day: int, shift: str, conn: sqlite3.Connection = Conn) -> Response:
+        week, slot = _week_or_404(conn, week_id), _slot(day, shift)
+        if week is None or slot is None:
+            return HTMLResponse("", status_code=404)
+        schedule = db.load_schedule(conn, week_id)
+        employees = db.list_employees(conn)
+        nxt = db.get_week(conn, week.week_start + timedelta(days=7))
+        next_monday = (frozenset(db.load_schedule(conn, nxt.id).employees_on(Slot(0, Shift.MORNING)))
+                       if nxt else frozenset())
+        people = views.candidates(employees, db.load_preferences(conn, week_id), schedule,
+                                  db.build_history(conn, week.week_start), slot, next_monday)
+        return _render(request, "_edit_shift.html", week=week, slot=slot, people=people,
+                       title=views.slot_title(week.week_start, slot), shift_label=views.SHIFT_LABEL[slot.shift],
+                       reason=schedule.empty_reasons.get(slot, ""),
+                       sunday_evening=slot == Slot(6, Shift.EVENING))
+
+    @app.post("/tydzien/{week_id}/zmiana/{day}/{shift}")
+    def edit_save(request: Request, week_id: int, day: int, shift: str,
+                  employee: list[str] = Form(default=[]), reason: str = Form(default=""),
+                  conn: sqlite3.Connection = Conn) -> Response:
+        week, slot = _week_or_404(conn, week_id), _slot(day, shift)
+        if week is None or slot is None:
+            return _back("/tydzien", err="Nie ma takiej zmiany", htmx=_is_htmx(request))
+        ids = [_int(v) for v in employee]
+        if any(i is None or not db.is_active(conn, i) for i in ids):
+            return _back(_week_url(week), err="Nieznany lub nieaktywny pracownik", htmx=_is_htmx(request))
+        try:
+            violations = cycle.edit_slot(conn, week_id, slot, ids, reason=reason.strip()[:200] or None)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc), htmx=_is_htmx(request))
+        nxt = [v for v in violations if v.message.startswith("Następny tydzień")]
+        ok = "Zapisano zmianę" + (f" · uwaga: {nxt[0].message}" if nxt else "")
+        return _back(_week_url(week), ok=ok, htmx=_is_htmx(request))
+
+    # ---- rozesłanie (okno) ----
+
+    def _publish_ctx(conn: sqlite3.Connection, week: db.Week) -> dict:
+        ov = cycle.week_overview(conn, week.id)
+        linked = db.telegram_chat_ids(conn)
+        return {
+            "week": week,
+            "label": views.week_label(week.week_start),
+            "days": views.day_headers(week.week_start),
+            "sched": views.schedule_view(ov, _names(conn)),
+            "recipients": len(linked),
+            "unlinked": [e.name for e in ov.employees if e.id not in linked],
+            "names": {e.id: e.name for e in ov.employees},
+        }
+
+    @app.get("/tydzien/{week_id}/rozeslij", response_class=HTMLResponse)
+    def publish_form(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return HTMLResponse("", status_code=404)
+        return _render(request, "_publish.html", **_publish_ctx(conn, week))
+
+    @app.post("/tydzien/{week_id}/rozeslij")
+    def publish(request: Request, week_id: int, ack: str | None = Form(default=None),
+                conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia", htmx=_is_htmx(request))
+        try:
+            out = cycle.publish(conn, week_id, acknowledge_violations=bool(ack))
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc), htmx=_is_htmx(request))
+        if not out.published:
+            return _render(request, "_publish.html", **_publish_ctx(conn, db.get_week_by_id(conn, week_id)),
+                           need_ack=True)
+        what = "Poprawiony grafik" if out.is_correction else "Grafik"
+        notify = request.app.state.on_publish
+        if notify is None or not request.app.state.telegram_active:
+            return _back(_week_url(week), ok=f"{what} oznaczony jako rozesłany (bez wysyłki przez Telegram) · "
+                                            f"wersja {out.version}", htmx=_is_htmx(request))
+        try:
+            notify(week_id, out)
+        except Exception as exc:  # noqa: BLE001 - publikacja już zapisana; wysyłkę można powtórzyć
+            return _back(_week_url(week), err=f"{what} opublikowany (wersja {out.version}), ale wysyłka nie "
+                                             f"powiodła się: {exc}", htmx=_is_htmx(request))
+        return _back(_week_url(week), ok=f"{what} rozesłany do {len(out.recipients)} os. przez Telegram · "
+                                        f"wersja {out.version}", htmx=_is_htmx(request))
+
+    # ---- symulator ----
+
+    @app.get("/symulator", response_class=HTMLResponse)
+    def simulator(request: Request, osoba: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
+        week = cycle.planned_week(conn)
+        employees = db.list_employees(conn)
+        prefs = db.load_preferences(conn, week.id)
+        open_ids = [e.id for e in employees if e.id not in prefs]
+        wanted = _int(osoba)
+        selected = wanted if wanted in open_ids else (open_ids[0] if open_ids else None)
+        return _render(
+            request, "simulator.html", nav="sim", week=week, label=views.week_label(week.week_start),
+            days=views.day_headers(week.week_start), employees=employees, sent=set(prefs), selected=selected,
+            selected_name=next((e.name for e in employees if e.id == selected), None),
+            collecting=week.status is WeekStatus.COLLECTING,
+            shifts=[(Shift.MORNING, "7–15"), (Shift.EVENING, "15–23")],
+            prefs=[("CAN", "mogę"), ("PREFER_NOT", "wolę nie"), ("CANNOT", "nie mogę")],
+        )
+
+    @app.post("/symulator")
+    async def simulator_submit(request: Request, conn: sqlite3.Connection = Conn) -> Response:
+        form = await request.form()
+        week = await run_in_threadpool(cycle.planned_week, conn)
+        employee_id = _int(form.get("employee"))
+        if employee_id is None:
+            return _back("/symulator", err="Wybierz pracownika")
+        grid = {}
+        for slot in ALL_SLOTS:
+            value = str(form.get(f"c_{slot.day}_{slot.shift.name}", "CAN"))
+            grid[slot] = Availability[value] if value in Availability.__members__ else Availability.CAN
+        prefs = Preferences(employee_id, grid=grid, note=str(form.get("note", "")).strip()[:500])
+        try:
+            # w puli wątków: ostatnia odpowiedź uruchamia solver, który nie może blokować serwera
+            out = await run_in_threadpool(cycle.submit_preferences, conn, week.id, prefs, request.app.state.settings)
+        except cycle.CycleError as exc:
+            return _back(f"/symulator?osoba={employee_id}", err=str(exc))
+        if out.auto_generate is not None:
+            if out.auto_generate.generated:
+                return _back(_week_url(week), ok="Wszyscy odpowiedzieli – grafik ułożył się automatycznie")
+            return _back(_week_url(week), err=f"Wszyscy odpowiedzieli, ale: {out.auto_generate.message}")
+        return _back("/symulator", ok="Preferencje zapisane")
+
+    # ---- pracownicy ----
+
+    @app.get("/pracownicy", response_class=HTMLResponse)
+    def employees_page(request: Request, conn: sqlite3.Connection = Conn) -> Response:
+        employees = db.list_employees(conn)
+        names = {e.id: e.name for e in db.list_employees(conn, active_only=False)}
+        return _render(request, "employees.html", nav="emp", employees=employees,
+                       usernames=db.telegram_usernames(conn), requests=db.pending_link_requests(conn), names=names,
+                       pending_ids={r.employee_id for r in db.pending_link_requests(conn)})
+
+    @app.post("/pracownicy")
+    def employee_add(name: str = Form(...), limit: int = Form(40), conn: sqlite3.Connection = Conn) -> Response:
+        name = " ".join(name.split())
+        if not name:
+            return _back("/pracownicy", err="Podaj imię i nazwisko")
+        if not 0 <= limit <= 168:
+            return _back("/pracownicy", err="Limit godzin musi mieścić się w 0–168")
+        try:
+            db.add_employee(conn, name, limit)
+        except ValueError as exc:
+            return _back("/pracownicy", err=str(exc))
+        return _back("/pracownicy", ok=f"Dodano: {name}")
+
+    @app.post("/pracownicy/{employee_id}/limit")
+    def employee_limit(employee_id: int, limit: int = Form(...), conn: sqlite3.Connection = Conn) -> Response:
+        if not db.is_active(conn, employee_id):
+            return _back("/pracownicy", err="Nie ma takiego aktywnego pracownika")
+        if not 0 <= limit <= 168:
+            return _back("/pracownicy", err="Limit godzin musi mieścić się w 0–168")
+        db.update_employee(conn, employee_id, weekly_hours_limit=limit)
+        return _back("/pracownicy", ok="Zapisano limit")
+
+    @app.post("/pracownicy/{employee_id}/dezaktywuj")
+    def employee_deactivate(employee_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        if not db.is_active(conn, employee_id):
+            return _back("/pracownicy", err="Nie ma takiego aktywnego pracownika")
+        db.deactivate_employee(conn, employee_id)
+        return _back("/pracownicy", ok="Pracownik dezaktywowany (zostaje w historii)")
+
+    @app.post("/powiazania/{request_id}/potwierdz")
+    def link_confirm(request_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        try:
+            db.confirm_link(conn, request_id)
+        except KeyError:
+            return _back("/pracownicy", err="Nie ma takiej prośby o powiązanie")
+        except ValueError:
+            return _back("/pracownicy", err="Tę prośbę już rozpatrzono")
+        return _back("/pracownicy", ok="Konto Telegram powiązane")
+
+    @app.post("/powiazania/{request_id}/odrzuc")
+    def link_reject(request_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        if not db.reject_link(conn, request_id):
+            return _back("/pracownicy", err="Nie ma takiej oczekującej prośby")
+        return _back("/pracownicy", ok="Prośba odrzucona")

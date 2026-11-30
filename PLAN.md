@@ -79,7 +79,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 **Gotowe, gdy:** cały cykl przechodzi w teście bez UI.
 
 ## Etap 4: Panel menadżerki + symulator (~2 h), kamień milowy MVP
-**Pliki:** `web/app.py`, `web/templates/*`, `web/static/` (Pico.css, HTMX)
+**Pliki:** `web/app.py`, `web/templates/*`, `web/static/` (`app.css`, `app.js`, HTMX)
 - Strony:
   - **Pracownicy:** lista, limit godzin, status powiązania z Telegramem, przycisk „Potwierdź powiązanie”.
   - **Tydzień:** status cyklu, kto odpowiedział, przyciski „Rozpocznij zbieranie” i „Zamknij zbieranie i generuj grafik”.

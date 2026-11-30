@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Symulator{% endblock %}
+{% block content %}
+<section class="head">
+  <div class="head__main stack-xs">
+    <h1>Symulator preferencji</h1>
+    <p class="muted lead">Zaznacz preferencje za pracownika tak, jak zrobiłby to w Telegramie. Działa bez tokenu bota – do testów i dla osób bez konta.</p>
+  </div>
+</section>
+
+{% if not collecting %}
+  <section class="card empty">
+    <h2>Zbieranie preferencji nie trwa</h2>
+    <p>Tydzień {{ label }}: {% if week.status.value == 'DRAFT' %}najpierw rozpocznij zbieranie{% else %}preferencje są już zamknięte{% endif %}.</p>
+    <p><a class="btn" href="/tydzien">Przejdź do tygodnia</a></p>
+  </section>
+{% elif not employees %}
+  <section class="card empty">
+    <h2>Brak pracowników</h2>
+    <p><a class="btn" href="/pracownicy">Dodaj pracowników</a></p>
+  </section>
+{% else %}
+  <nav class="pills" aria-label="Pracownik">
+    {% for e in employees %}
+      {% if e.id in sent %}
+        <span class="pillbtn pillbtn--sent"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>{{ e.name }}</span>
+      {% else %}
+        <a class="pillbtn {% if e.id == selected %}pillbtn--active{% endif %}" href="/symulator?osoba={{ e.id }}" {% if e.id == selected %}aria-current="true"{% endif %}>{{ e.name }}</a>
+      {% endif %}
+    {% endfor %}
+  </nav>
+
+  {% if selected %}
+  <form class="card card__pad stack" method="post" action="/symulator" data-confirm="Wysłać preferencje za: {{ selected_name }}? Później nie da się ich zmienić.">
+    <input type="hidden" name="employee" value="{{ selected }}">
+    <div class="row-between">
+      <h2>{{ selected_name }} · {{ label }}</h2>
+      <span class="muted small">Kliknij pole, aby zmienić: mogę → wolę nie → nie mogę</span>
+    </div>
+    <div class="scroll">
+      <div class="simgrid">
+        <span></span>
+        {% for d in days %}<span class="simgrid__day">{{ d.short }} {{ d.date }}</span>{% endfor %}
+        {% for shift, lbl in shifts %}
+          <span class="simgrid__shift">{{ lbl }}</span>
+          {% for d in days %}
+            <span class="prefcell">
+              {# Bez JS działa zwykła lista wyboru; JS zamienia ją na przycisk przełączany kliknięciem. #}
+              <select name="c_{{ loop.index0 }}_{{ shift.name }}" aria-label="{{ d.short }} {{ lbl }}" data-pref-select>
+                {% for value, text in prefs %}<option value="{{ value }}">{{ text }}</option>{% endfor %}
+              </select>
+            </span>
+          {% endfor %}
+        {% endfor %}
+      </div>
+    </div>
+    <div class="field">
+      <label for="note">Uwaga dla menadżerki <span class="muted">(opcjonalnie)</span></label>
+      <textarea id="note" name="note" rows="2" maxlength="500" placeholder="np. w środę mogę dopiero od 16"></textarea>
+    </div>
+    <div class="row-between">
+      <span class="muted small">Preferencje wysyła się raz – później nie da się ich zmienić.</span>
+      <button class="btn btn--primary" type="submit">Wyślij za: {{ selected_name }}</button>
+    </div>
+  </form>
+  {% else %}
+    <section class="card empty"><h2>Wszyscy już odpowiedzieli</h2><p><a class="btn" href="/tydzien">Zobacz tydzień</a></p></section>
+  {% endif %}
+{% endif %}
+{% endblock %}

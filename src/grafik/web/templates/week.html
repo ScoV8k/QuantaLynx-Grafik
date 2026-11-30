@@ -1,0 +1,243 @@
+{% extends "base.html" %}
+{% block title %}{{ label }}{% endblock %}
+{% block content %}
+{% set actions = ov.actions if ov else [] %}
+
+<section class="head">
+  <div class="head__main">
+    <div class="weeknav">
+      {% if prev %}
+        <a class="iconbtn" href="/tydzien?od={{ prev }}" aria-label="Poprzedni tydzień"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></a>
+      {% else %}
+        <span class="iconbtn iconbtn--off" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg></span>
+      {% endif %}
+      <h1>{{ label }}</h1>
+      {% if next %}
+        <a class="iconbtn" href="/tydzien?od={{ next }}" aria-label="Następny tydzień"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
+      {% else %}
+        <span class="iconbtn iconbtn--off" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></span>
+      {% endif %}
+    </div>
+    {% if week %}
+    <ol class="steps" aria-label="Etap tygodnia">
+      {% for s in steps %}
+        {% if not loop.first %}<li class="steps__line" aria-hidden="true"></li>{% endif %}
+        <li class="steps__item steps__item--{{ s.state }}" {% if s.state == 'current' %}aria-current="step"{% endif %}>
+          <span class="steps__dot">{% if s.state == 'done' %}<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>{% endif %}</span>
+          {{ s.label }}
+        </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </div>
+
+  <div class="head__actions">
+    {% if 'regenerate' in actions %}
+      <form method="post" action="/tydzien/{{ week.id }}/uloz-ponownie" data-confirm="Ułożyć grafik od nowa? Ręczne poprawki zostaną nadpisane.">
+        <button class="btn" type="submit">Ułóż ponownie</button>
+      </form>
+    {% endif %}
+    {% if 'start_collecting' in actions %}
+      <form method="post" action="/tydzien/{{ week.id }}/start">
+        <button class="btn btn--primary" type="submit">Rozpocznij zbieranie</button>
+      </form>
+    {% endif %}
+    {% if 'close_and_generate' in actions %}
+      <form method="post" action="/tydzien/{{ week.id }}/zamknij" {% if ov.missing %}data-confirm="Nie odpowiedziało {{ ov.missing|length }} os. – będą traktowane jako dostępne. Ułożyć grafik?"{% endif %}>
+        <button class="btn btn--primary" type="submit">Zamknij zbieranie i ułóż grafik</button>
+      </form>
+    {% endif %}
+    {% if 'publish' in actions %}
+      <button class="btn btn--primary" type="button" hx-get="/tydzien/{{ week.id }}/rozeslij" hx-target="#overlay">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+        {% if week.needs_resend %}Roześlij poprawiony grafik{% else %}Roześlij grafik{% endif %}
+      </button>
+    {% endif %}
+  </div>
+</section>
+
+{% if not week %}
+  <section class="card empty">
+    <h2>Brak grafiku na ten tydzień</h2>
+    <p>Ten tydzień nie był planowany w aplikacji.</p>
+  </section>
+
+{% elif week.status.value == 'DRAFT' %}
+  <section class="card empty">
+    {% if past %}
+      <h2>Ten tydzień minął bez grafiku</h2>
+      <p>Nie był rozesłany, więc nie liczy się do historii.</p>
+    {% else %}
+      <h2>Gotowe do zbierania preferencji</h2>
+      <p>Po kliknięciu „Rozpocznij zbieranie” bot wyśle każdemu powiązanemu pracownikowi siatkę 7 dni × 2 zmiany.
+        {% if not telegram %}W trybie demo preferencje wpiszesz w <a href="/symulator">symulatorze</a>.{% endif %}</p>
+      <p class="muted">Aktywni pracownicy: {{ ov.employees|length }} · z Telegramem: {{ linked|length }}</p>
+    {% endif %}
+  </section>
+
+{% elif week.status.value == 'COLLECTING' and past %}
+  <section class="card empty">
+    <h2>Ten tydzień minął bez ułożonego grafiku</h2>
+    <p>Zbieranie nie zostało zamknięte na czas. Tydzień nie liczy się do historii i nie blokuje kolejnych.</p>
+  </section>
+
+{% elif week.status.value == 'COLLECTING' %}
+  {% set total = ov.employees|length %}
+  {% set done = ov.responded|length %}
+  <div class="split">
+    <section class="card split__main" aria-label="Odpowiedzi">
+      <div class="card__pad stack">
+        <div class="row-between">
+          <h2>Odpowiedzi</h2>
+          <span class="muted"><strong class="big">{{ done }}</strong> z {{ total }}</span>
+        </div>
+        <div class="progress" aria-hidden="true"><div style="width: {{ (100 * done / total)|round|int if total else 0 }}%"></div></div>
+        <p class="muted small">Grafik ułoży się sam, gdy odpowiedzą wszyscy. Kto nie odpowie do zamknięcia, będzie traktowany jako dostępny.</p>
+      </div>
+      <ul class="people">
+        {% for e in ov.employees %}
+          {% set p = ov.preferences.get(e.id) %}
+          <li>
+            <span class="avatar" aria-hidden="true">{{ e.name.split()|map('first')|join('')|upper }}</span>
+            <div class="people__who">
+              <strong>{{ e.name }}</strong>
+              {% if p and p.note %}<span class="muted small">„{{ p.note }}”</span>{% endif %}
+            </div>
+            {% if p %}
+              <span class="badge badge--ok">Wysłane</span>
+            {% elif e.id in linked %}
+              <span class="badge">Czeka na odpowiedź</span>
+            {% else %}
+              <a class="badge badge--warn" href="/symulator?osoba={{ e.id }}">Bez Telegrama – uzupełnij w symulatorze</a>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </section>
+    <aside class="split__side stack">
+      <section class="card card__pad stack-s">
+        <h2>Jak to działa</h2>
+        <ol class="small muted howto">
+          <li>Każdy dostaje siatkę 7 dni × 2 zmiany.</li>
+          <li>Zaznacza: mogę / wolę nie / nie mogę i może dodać uwagę.</li>
+          <li>Preferencje wysyła się raz – bez poprawek.</li>
+          <li>Po ostatniej odpowiedzi grafik układa się automatycznie.</li>
+        </ol>
+      </section>
+    </aside>
+  </div>
+
+{% else %}
+  {% if past %}
+    <div class="notice">Ten tydzień minął – grafik jest tylko do podglądu.</div>
+  {% elif week.needs_resend %}
+    <div class="notice notice--warn">Grafik zmieniono po rozesłaniu. Pracownicy mają jeszcze starą wersję – roześlij poprawkę.</div>
+  {% elif week.status.value == 'PUBLISHED' %}
+    <div class="notice notice--ok">Grafik rozesłany (wersja {{ week.published_version }}). W nagłej sytuacji kliknij zmianę, aby ją poprawić.</div>
+  {% endif %}
+
+  <section class="summary" aria-label="Podsumowanie">
+    <span><strong>{{ ov.responded|length }} z {{ ov.employees|length }}</strong> osób wysłało preferencje</span>
+    <span><strong>{{ sched.staffed }} z 14</strong> zmian w pełni obsadzonych</span>
+    <span><strong {% if sched.blocking %}class="text-bad"{% endif %}>{{ sched.blocking|length }}</strong> naruszeń zasad · <strong class="text-warn">{{ sched.soft|length }}</strong> uwag</span>
+  </section>
+
+  {% set editable = 'edit' in actions %}
+  <section class="card" aria-label="Grafik">
+    <div class="scroll">
+      <table class="sched">
+        <thead>
+          <tr>
+            <th scope="col" class="sched__name">Pracownik</th>
+            {% for d in days %}
+              <th scope="col" class="{% if d.weekend %}sched__we{% endif %}">{{ d.short }} <span>{{ d.date }}</span></th>
+            {% endfor %}
+            <th scope="col" class="sched__hours">Godziny</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in sched.rows %}
+            <tr>
+              <th scope="row" class="sched__name">
+                <span class="sched__person">{{ r.employee.name }}</span>
+                {% if r.no_response %}<span class="sched__sub">brak odpowiedzi – traktowany jako dostępny</span>{% endif %}
+              </th>
+              {% for day_cells in r.cells %}
+                {% set d = days[loop.index0] %}
+                <td class="{% if d.weekend %}sched__we{% endif %}">
+                  <div class="cellstack">
+                  {% for c in day_cells %}
+                    {% set cls = 'chip chip--' ~ c.kind ~ (' chip--pn' if c.prefer_not else '') ~ (' chip--bad' if c.violation else '') %}
+                    {% set lbl = '7–15' if c.kind == 'm' else '15–23' %}
+                    {% if editable %}
+                      <button type="button" class="{{ cls }}" hx-get="/tydzien/{{ week.id }}/zmiana/{{ c.slot.day }}/{{ c.slot.shift.name|lower }}" hx-target="#overlay"
+                        aria-label="{{ r.employee.name }}, {{ d.short }} {{ lbl }}{% if c.prefer_not %}, zgłoszono wolę nie{% endif %}{% if c.violation %}, łamie zasadę{% endif %} – edytuj">{{ lbl }}</button>
+                    {% else %}
+                      <span class="{{ cls }}">{{ lbl }}</span>
+                    {% endif %}
+                  {% else %}
+                    <span class="sched__off" aria-label="wolne">·</span>
+                  {% endfor %}
+                  </div>
+                </td>
+              {% endfor %}
+              <td class="sched__hours">
+                <span class="{% if r.over_limit %}text-bad{% endif %}"><strong>{{ r.hours }} h</strong> / {{ r.employee.weekly_hours_limit }}</span>
+                <span class="bar" aria-hidden="true"><span style="width: {{ r.pct }}%"></span></span>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th scope="row" class="sched__name">Obsada</th>
+            {% for day in sched.coverage %}
+              <td class="{% if days[loop.index0].weekend %}sched__we{% endif %}">
+                <div class="cov">
+                  {% for c in day %}
+                    {% set txt = ('7–15 ' if loop.first else '15–23 ') ~ c.count ~ '/2' %}
+                    {% if editable %}
+                      <button type="button" class="cov__slot {% if not c.full %}cov__slot--gap{% endif %}" hx-get="/tydzien/{{ week.id }}/zmiana/{{ c.slot.day }}/{{ c.slot.shift.name|lower }}" hx-target="#overlay" {% if c.reason %}title="{{ c.reason }}"{% endif %}>{{ txt }}</button>
+                    {% else %}
+                      <span class="cov__slot {% if not c.full %}cov__slot--gap{% endif %}" {% if c.reason %}title="{{ c.reason }}"{% endif %}>{{ txt }}</span>
+                    {% endif %}
+                  {% endfor %}
+                </div>
+              </td>
+            {% endfor %}
+            <td class="sched__hours">{{ sched.total_hours }} h</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </section>
+
+  <div class="legend">
+    <span><i class="legend__sw chip--m"></i>Ranna 7–15</span>
+    <span><i class="legend__sw chip--e"></i>Popołudniowa 15–23</span>
+    <span><i class="legend__sw legend__sw--pn"></i>Zgłoszono „wolę nie”</span>
+    <span><i class="legend__sw legend__sw--bad"></i>Łamie zasadę</span>
+    {% if editable %}<span>Kliknij zmianę lub obsadę, aby ją zmienić.</span>{% endif %}
+  </div>
+
+  {% if sched.hard or sched.soft or sched.understaffed or ov.missing %}
+  <section class="card card__pad stack-s" aria-label="Do sprawdzenia">
+    <h2>Do sprawdzenia</h2>
+    <ul class="issues">
+      {% for msg in sched.hard %}
+        <li class="issues__item issues__item--bad">{{ msg }}</li>
+      {% endfor %}
+      {% for c in sched.understaffed %}
+        <li class="issues__item issues__item--gap">Obsada {{ days[c.slot.day].short }} {{ '7–15' if c.slot.shift.name == 'MORNING' else '15–23' }}: {{ c.count }}/2{% if c.reason %} – {{ c.reason }}{% endif %}</li>
+      {% endfor %}
+      {% for msg in sched.soft %}
+        <li class="issues__item issues__item--warn">{{ msg }}</li>
+      {% endfor %}
+      {% for emp_id in ov.missing %}
+        <li class="issues__item">{{ names[emp_id] }} nie wysłał(a) preferencji – grafik zakłada, że może każdego dnia.</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+{% endif %}
+{% endblock %}

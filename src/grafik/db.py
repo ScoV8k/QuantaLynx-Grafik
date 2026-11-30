@@ -164,11 +164,15 @@ class LinkRequest:
 # --- połączenie i schemat -------------------------------------------------------
 
 
-def connect(path: str | Path, timeout: float = 5.0) -> sqlite3.Connection:
-    """Nowe połączenie (jedno na żądanie / zadanie). Tworzy katalog i schemat, jeśli trzeba."""
+def connect(path: str | Path, timeout: float = 5.0, check_same_thread: bool = True) -> sqlite3.Connection:
+    """Nowe połączenie (jedno na żądanie / zadanie). Tworzy katalog i schemat, jeśli trzeba.
+
+    `check_same_thread=False` tylko dla połączenia na jedno żądanie HTTP: FastAPI może otworzyć
+    je w innym wątku puli niż ten, który obsługuje endpoint, ale nigdy nie używa go równolegle.
+    """
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=timeout)
+    conn = sqlite3.connect(path, timeout=timeout, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     if str(path) != ":memory:":
@@ -329,15 +333,29 @@ def confirm_link(conn: sqlite3.Connection, request_id: int) -> None:
                      (req["employee_id"],))
 
 
-def reject_link(conn: sqlite3.Connection, request_id: int) -> None:
+def reject_link(conn: sqlite3.Connection, request_id: int) -> bool:
+    """Odrzuca oczekującą prośbę. False, gdy prośby nie ma albo nie jest już oczekująca."""
     with conn:
-        conn.execute("UPDATE link_requests SET status = 'rejected' WHERE id = ?", (request_id,))
+        cur = conn.execute("UPDATE link_requests SET status = 'rejected' WHERE id = ? AND status = 'pending'",
+                           (request_id,))
+    return cur.rowcount == 1
 
 
 def employee_by_telegram(conn: sqlite3.Connection, telegram_user_id: int) -> Employee | None:
     row = conn.execute("SELECT * FROM employees WHERE telegram_user_id = ? AND active = 1",
                        (telegram_user_id,)).fetchone()
     return _employee(row) if row else None
+
+
+def telegram_usernames(conn: sqlite3.Connection) -> dict[int, str | None]:
+    """employee_id -> nazwa konta Telegram (z potwierdzonej prośby) dla powiązanych aktywnych osób."""
+    rows = conn.execute(
+        "SELECT e.id, (SELECT r.telegram_username FROM link_requests r"
+        "              WHERE r.employee_id = e.id AND r.status = 'confirmed'"
+        "                AND r.telegram_user_id = e.telegram_user_id ORDER BY r.id DESC LIMIT 1) AS username"
+        "  FROM employees e WHERE e.active = 1 AND e.telegram_user_id IS NOT NULL"
+    )
+    return {r["id"]: r["username"] for r in rows}
 
 
 def telegram_chat_ids(conn: sqlite3.Connection) -> dict[int, int]:

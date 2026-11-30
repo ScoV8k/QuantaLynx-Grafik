@@ -1,0 +1,52 @@
+<div class="backdrop" data-close></div>
+<aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="edit-title">
+  <form class="drawer__form" hx-post="/tydzien/{{ week.id }}/zmiana/{{ slot.day }}/{{ slot.shift.name|lower }}" data-edit-form>
+    <div class="drawer__head">
+      <div class="stack-xs">
+        <span class="eyebrow">{{ title }}</span>
+        <h2 id="edit-title" class="drawer__title">Zmiana <span class="chip chip--{{ 'm' if slot.shift.name == 'MORNING' else 'e' }} chip--static">{{ shift_label }}</span></h2>
+      </div>
+      <button type="button" class="iconbtn" data-close aria-label="Zamknij"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+
+    <div class="drawer__count row-between">
+      <strong>Kto pracuje</strong>
+      <span class="muted small">wybrano <strong class="text-accent" data-count>{{ people|selectattr('checked')|list|length }}</strong> z 2</span>
+    </div>
+
+    <ul class="cands">
+      {% for p in people %}
+        <li>
+          <label class="cand {% if p.problems %}cand--problem{% endif %}">
+            <input type="checkbox" name="employee" value="{{ p.employee.id }}" {% if p.checked %}checked{% endif %}>
+            <span class="cand__who">
+              <span class="cand__name">{{ p.employee.name }}</span>
+              <span class="cand__meta">
+                {% if p.problems %}{{ p.problems|join(' · ') }}{% else %}{{ p.hours }} h w tym tygodniu{% endif %}
+              </span>
+            </span>
+            {% if p.availability == 'can' %}<span class="badge badge--ok">mogę</span>
+            {% elif p.availability == 'prefer_not' %}<span class="badge badge--warn">wolę nie</span>
+            {% elif p.availability == 'cannot' %}<span class="badge badge--bad">nie mogę</span>
+            {% else %}<span class="badge">brak odp.</span>{% endif %}
+          </label>
+        </li>
+      {% endfor %}
+    </ul>
+
+    {% if sunday_evening %}
+      <p class="hint hint--warn">Zmiana niedzielna 15–23 wpływa też na poniedziałek 7–15 następnego tygodnia (11 h odpoczynku).</p>
+    {% endif %}
+    <p class="hint">Osoby z uwagami można wybrać w nagłej sytuacji – rozesłanie będzie wymagało potwierdzenia.</p>
+
+    <div class="field drawer__reason">
+      <label for="gap-reason">Powód, jeśli zostaje mniej niż 2 osoby</label>
+      <input id="gap-reason" name="reason" type="text" maxlength="200" value="{{ reason if reason != 'ręczna zmiana menadżerki' else '' }}" placeholder="np. zamknięcie sali, szkolenie">
+    </div>
+
+    <div class="drawer__foot">
+      <button type="button" class="btn" data-close>Anuluj</button>
+      <button type="submit" class="btn btn--primary">Zapisz zmianę</button>
+    </div>
+  </form>
+</aside>

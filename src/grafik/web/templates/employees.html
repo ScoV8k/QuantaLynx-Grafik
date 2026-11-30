@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Pracownicy{% endblock %}
+{% block content %}
+<section class="head">
+  <div class="head__main"><h1>Pracownicy</h1></div>
+  <div class="head__actions">
+    {% if telegram %}
+      <span class="small muted">Wyślij wszystkim link do bota – każdy wybierze swoje nazwisko, a Ty potwierdzisz.</span>
+    {% else %}
+      <span class="small muted">Bot nie jest skonfigurowany (brak TELEGRAM_BOT_TOKEN) – preferencje wpisuje się w symulatorze.</span>
+    {% endif %}
+  </div>
+</section>
+
+{% if requests %}
+<section class="card card__pad stack-s card--attention" aria-label="Prośby o powiązanie">
+  <h2>Czeka na potwierdzenie ({{ requests|length }})</h2>
+  {% for r in requests %}
+    <div class="row-between wrap">
+      <span>Konto <strong>{{ '@' ~ r.telegram_username if r.telegram_username else 'Telegram #' ~ r.telegram_user_id }}</strong> wybrało nazwisko <strong>{{ names.get(r.employee_id, '?') }}</strong>. Potwierdź tylko, jeśli to na pewno ta osoba.</span>
+      <span class="btnrow">
+        <form method="post" action="/powiazania/{{ r.id }}/odrzuc"><button class="btn" type="submit">Odrzuć</button></form>
+        <form method="post" action="/powiazania/{{ r.id }}/potwierdz"><button class="btn btn--primary" type="submit">Potwierdź</button></form>
+      </span>
+    </div>
+  {% endfor %}
+</section>
+{% endif %}
+
+<section class="card" aria-label="Lista pracowników">
+  <div class="scroll">
+    <table class="table">
+      <thead>
+        <tr><th scope="col">Imię i nazwisko</th><th scope="col">Limit tygodniowy</th><th scope="col">Telegram</th><th scope="col"><span class="sr">Akcje</span></th></tr>
+      </thead>
+      <tbody>
+        {% for e in employees %}
+          <tr>
+            <th scope="row">{{ e.name }}</th>
+            <td>
+              <form class="inline" method="post" action="/pracownicy/{{ e.id }}/limit">
+                <input class="num" type="number" name="limit" value="{{ e.weekly_hours_limit }}" min="0" max="168" step="1" aria-label="Limit godzin – {{ e.name }}" data-dirty-save>
+                <span class="muted small">h</span>
+                <button class="btn btn--sm btn--ghost" type="submit">Zapisz</button>
+              </form>
+            </td>
+            <td>
+              {% if e.id in usernames %}
+                <span class="dot dot--ok">{{ '@' ~ usernames[e.id] if usernames[e.id] else 'powiązany' }}</span>
+              {% elif e.id in pending_ids %}
+                <span class="dot dot--warn">czeka na potwierdzenie</span>
+              {% else %}
+                <span class="muted">nie powiązano</span>
+              {% endif %}
+            </td>
+            <td class="right">
+              <form method="post" action="/pracownicy/{{ e.id }}/dezaktywuj" data-confirm="Dezaktywować: {{ e.name }}? Zniknie z nowych grafików, ale zostanie w historii.">
+                <button class="btn btn--ghost btn--sm" type="submit">Dezaktywuj</button>
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="muted">Brak pracowników – dodaj pierwszą osobę poniżej albo uruchom aplikację z flagą --demo.</td></tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="4">
+            <form class="addrow" method="post" action="/pracownicy">
+              <label class="sr" for="new-name">Imię i nazwisko nowej osoby</label>
+              <input id="new-name" name="name" type="text" required maxlength="80" placeholder="Imię i nazwisko nowej osoby">
+              <label class="sr" for="new-limit">Limit godzin</label>
+              <input id="new-limit" class="num" name="limit" type="number" value="40" min="0" max="168" step="1">
+              <span class="muted small">h</span>
+              <button class="btn btn--outline" type="submit">Dodaj</button>
+            </form>
+          </td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+{% endblock %}

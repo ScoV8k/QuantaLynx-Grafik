@@ -7,7 +7,7 @@ Grafik zmian dla restauracji. Pracownicy zgłaszają dostępność przez bota Te
 - `uv run pytest`: testy (globalny timeout 30 s w `pyproject.toml`)
 
 ## Stack
-Python 3.12+, uv, OR-Tools (CP-SAT), FastAPI + Jinja2 + HTMX, Pico.css, python-telegram-bot, Pillow (obrazek grafiku), SQLite (`sqlite3`).
+Python 3.12+, uv, OR-Tools (CP-SAT), FastAPI + Jinja2 + HTMX (vendorowany w `web/static`), własny `app.css` (bez frameworka CSS), python-telegram-bot, Pillow (obrazek grafiku), SQLite (`sqlite3`).
 
 ## Architektura (`src/grafik/`)
 - `domain.py`: modele i stałe. Bez I/O.

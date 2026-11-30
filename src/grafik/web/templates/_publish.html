@@ -1,0 +1,58 @@
+<div class="backdrop" data-close></div>
+<div class="modal" role="dialog" aria-modal="true" aria-labelledby="pub-title">
+  <form hx-post="/tydzien/{{ week.id }}/rozeslij" hx-target="#overlay">
+    <div class="modal__head">
+      <h2 id="pub-title">{% if week.needs_resend %}Roześlij poprawiony grafik{% else %}Roześlij grafik{% endif %} {{ label }}</h2>
+      <p class="muted">Każdy dostanie na Telegramie obrazek z całym grafikiem.</p>
+    </div>
+
+    {% if sched %}
+    <div class="mini" aria-label="Podgląd grafiku">
+      <div class="mini__row mini__row--head"><span></span>{% for d in days %}<span>{{ d.short }}</span>{% endfor %}</div>
+      {% for r in sched.rows %}
+        <div class="mini__row">
+          <span class="mini__name">{{ r.employee.name }}</span>
+          {% for day_cells in r.cells %}<i class="mini__cell mini__cell--{{ 'bad' if day_cells|length > 1 else (day_cells[0].kind if day_cells else 'off') }}"></i>{% endfor %}
+        </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <div class="modal__body stack-s">
+      {% if sched and sched.blocking %}
+        <section class="box box--bad">
+          <h3>Łamie zasady ({{ sched.blocking|length }})</h3>
+          <ul>{% for msg in sched.blocking %}<li>{{ msg }}</li>{% endfor %}</ul>
+        </section>
+      {% endif %}
+      {% if sched and sched.understaffed %}
+        <section class="box">
+          <h3>Niepełna obsada ({{ sched.understaffed|length }})</h3>
+          <ul>{% for c in sched.understaffed %}<li>{{ days[c.slot.day].short }} {{ '7–15' if c.slot.shift.name == 'MORNING' else '15–23' }} – {{ c.count }} z 2 osób{% if c.reason %} · {{ c.reason }}{% endif %}</li>{% endfor %}</ul>
+        </section>
+      {% endif %}
+      <section class="small muted stack-xs">
+        {% if telegram %}
+          <span><strong class="text-ink">{{ recipients }} os.</strong> dostanie grafik przez Telegram.</span>
+          {% if unlinked %}<span>Bez powiązanego konta: {{ unlinked|join(', ') }} – przekaż im grafik osobiście.</span>{% endif %}
+        {% else %}
+          <span>Tryb demo: grafik zostanie oznaczony jako rozesłany, bez wysyłki przez Telegram.</span>
+        {% endif %}
+      </section>
+      {% if sched and sched.blocking %}
+        <label class="check {% if need_ack %}check--need{% endif %}">
+          <input type="checkbox" name="ack" value="1" data-ack>
+          Rozumiem, roześlij mimo naruszenia
+        </label>
+        {% if need_ack %}<p class="text-bad small">Zaznacz potwierdzenie, aby rozesłać grafik z naruszeniem.</p>{% endif %}
+      {% endif %}
+    </div>
+
+    <div class="modal__foot">
+      <button type="button" class="btn" data-close>Wróć do grafiku</button>
+      <button type="submit" class="btn btn--primary" {% if sched and sched.blocking %}data-needs-ack disabled{% endif %}>
+        {% if telegram %}Roześlij do {{ recipients }} os.{% else %}Oznacz jako rozesłany{% endif %}
+      </button>
+    </div>
+  </form>
+</div>
