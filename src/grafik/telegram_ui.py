@@ -6,6 +6,9 @@ a kliknięcie zmiany albo dnia ustawia ten stan. Ponowne kliknięcie tym samym p
 Stan siatki jest zapisany w samym callback_data: cyfra pędzla + 14 cyfr siatki (kolejność
 ALL_SLOTS). Bot nie trzyma więc szkicu siatki ani w pamięci, ani w bazie, a siatka działa
 też po restarcie aplikacji. Telegram dopuszcza do 64 bajtów callback_data.
+Ograniczenie: każdy przycisk niesie stan sprzed kliknięcia, więc dwa bardzo szybkie kliknięcia
+(zanim klawiatura się odświeży) mogą zgubić pierwsze zaznaczenie. „Wyślij” zawsze wysyła
+siatkę widoczną na ekranie, więc pracownik nie wyśle czegoś innego, niż widzi.
 """
 
 from __future__ import annotations
@@ -222,35 +225,34 @@ def _title(week_start: date) -> str:
 
 
 def grid_text(week_start: date, note: str = "", reminder: bool = False) -> str:
-    lines = []
+    """Treść wiadomości z siatką. Przypomnienie to sam tytuł."""
+    title = f"<b>{escape(_title(week_start))}</b>"
     if reminder:
-        lines.append("⏰ Przypomnienie: nie wysłano jeszcze preferencji.")
-    lines += [
-        f"<b>{escape(_title(week_start))}</b>",
-        "Wybierz w górnym wierszu: ✅ mogę, 🟡 wolę nie albo ❌ nie mogę. "
-        "Potem klikaj zmiany albo cały dzień. Ponowne kliknięcie przywraca ✅.",
-        "Na koniec kliknij <b>Wyślij</b>. Preferencje wysyła się raz, bez poprawek.",
-    ]
+        return title
+    lines = [title, "Wybierz stan u góry, potem klikaj zmiany lub dni."]
     if note:
         lines.append(f"Uwaga: „{escape(note)}”")
     return "\n".join(lines)
 
 
 def summary_text(week_start: date, grid: str, note: str = "") -> str:
-    """Treść wiadomości po wysłaniu: siatka tylko do odczytu."""
+    """Treść po wysłaniu: tylko zmiany inne niż ✅ (reszta to „mogę”)."""
     states = grid_to_availability(grid)
     lines = [f"✅ <b>Wysłano: {escape(_title(week_start))}</b>"]
     for day in range(len(DAY_NAMES)):
-        cells = [f"{SHIFT_LABELS[s.shift]} {ICONS[states[s]]}" for s in ALL_SLOTS if s.day == day]
-        lines.append(f"{_day_label(week_start, day)}: " + " · ".join(cells))
+        cells = [f"{SHIFT_LABELS[s.shift]} {ICONS[states[s]]}" for s in ALL_SLOTS
+                 if s.day == day and states[s] is not Availability.CAN]
+        if cells:
+            lines.append(f"{_day_label(week_start, day)}: " + " · ".join(cells))
+    if len(lines) == 1:
+        lines.append("Wszystkie zmiany: ✅")
     if note:
         lines.append(f"Uwaga: „{escape(note)}”")
     return "\n".join(lines)
 
 
 def note_prompt() -> str:
-    return (f"Napisz uwagę dla menadżerki w jednej wiadomości (do {NOTE_MAX_CHARS} znaków), "
-            "np. „w środę mogę dopiero od 16”. Siatka wróci zaraz potem. /anuluj – bez zmiany uwagi.")
+    return f"Napisz uwagę (do {NOTE_MAX_CHARS} znaków). /anuluj – bez zmian."
 
 
 # --- powiązanie konta ------------------------------------------------------------

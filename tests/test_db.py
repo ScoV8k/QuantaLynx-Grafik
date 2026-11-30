@@ -11,7 +11,16 @@ from datetime import date, timedelta
 
 import pytest
 
-from conftest import add_db_employees, make_rotation_schedule, make_schedule, publish_week
+from conftest import (
+    add_db_employees,
+    generate_week,
+    link_telegram,
+    make_rotation_schedule,
+    make_schedule,
+    publish_week,
+    table_count,
+    week_row,
+)
 from grafik import db
 from grafik.domain import (
     ALL_SLOTS,
@@ -167,6 +176,7 @@ def test_set_slot_overwrites_one_slot_with_manual_source(conn):
     emps = add_db_employees(conn, 7)
     week = db.get_or_create_week(conn, WEEK)
     db.save_schedule(conn, week.id, make_rotation_schedule([e.id for e in emps]))
+    db.set_week_status(conn, week.id, WeekStatus.GENERATED)
     db.set_slot(conn, week.id, MON_M, [6, 7])
 
     loaded = db.load_schedule(conn, week.id)
@@ -180,6 +190,7 @@ def test_set_slot_sets_empty_reason(conn):
     emps = add_db_employees(conn, 7)
     week = db.get_or_create_week(conn, WEEK)
     db.save_schedule(conn, week.id, make_rotation_schedule([e.id for e in emps]))
+    db.set_week_status(conn, week.id, WeekStatus.GENERATED)
     db.set_slot(conn, week.id, MON_M, [], reason="Remont kuchni")
     loaded = db.load_schedule(conn, week.id)
     assert loaded.assignments[MON_M] == []
@@ -190,8 +201,20 @@ def test_set_slot_without_reason_removes_previous_reason(conn):
     add_db_employees(conn, 7)
     week = db.get_or_create_week(conn, WEEK)
     db.save_schedule(conn, week.id, make_schedule({}, {MON_M: "Nikt nie może"}))
+    db.set_week_status(conn, week.id, WeekStatus.GENERATED)
     db.set_slot(conn, week.id, MON_M, [1, 2])
     assert db.load_schedule(conn, week.id).empty_reasons == {}
+
+
+@pytest.mark.parametrize("status", [WeekStatus.DRAFT, WeekStatus.COLLECTING])
+def test_set_slot_on_week_without_schedule_raises_state_changed(conn, status):
+    """Np. grafik wyczyszczony między sprawdzeniem a zapisem ręcznej zmiany: nic nie trafia do bazy."""
+    add_db_employees(conn, 7)
+    week = db.get_or_create_week(conn, WEEK)
+    db.set_week_status(conn, week.id, status)
+    with pytest.raises(db.StateChanged):
+        db.set_slot(conn, week.id, MON_M, [1, 2])
+    assert not db.has_schedule(conn, week.id)
 
 
 def test_save_schedule_on_published_week_raises_locked(conn):
@@ -641,3 +664,385 @@ def test_note_draft_survives_reconnect(db_path):
         assert db.note_draft(conn, week.id, a.id) == "po restarcie"
     finally:
         conn.close()
+
+
+# =============================================================================
+# D. Czyszczenie grafiku (clear_schedule), wycofanie rozesłanego grafiku, migracja v2 -> v3
+# =============================================================================
+
+GAP_REASON = "brak chętnych"
+
+
+def _schedule_with_gap(ids: list[int]):
+    """Rotacja z pustym poniedziałkowym porankiem (z powodem), żeby było co usuwać w empty_shifts."""
+    schedule = make_rotation_schedule(ids)
+    schedule.assignments[MON_M] = []
+    schedule.empty_reasons[MON_M] = GAP_REASON
+    return schedule
+
+
+def _save_answers(conn, week_id: int, ids: list[int]) -> None:
+    db.save_preferences(conn, week_id, Preferences(ids[0], grid={MON_M: Availability.CANNOT, SAT_E: Availability.PREFER_NOT},
+                                                   note="wolę rano"))
+    db.save_preferences(conn, week_id, Preferences(ids[1], grid={}, note=""))
+
+
+@pytest.fixture
+def staff_ids(conn) -> list[int]:
+    return [e.id for e in add_db_employees(conn, 7)]
+
+
+@pytest.fixture
+def gen_week(conn, staff_ids) -> db.Week:
+    """Planowany tydzień (2026-12-07) w GENERATED, z dwiema odpowiedziami i pustą zmianą z powodem."""
+    week = db.get_or_create_week(conn, WEEK)
+    _save_answers(conn, week.id, staff_ids)
+    return generate_week(conn, WEEK, _schedule_with_gap(staff_ids))
+
+
+@pytest.fixture
+def pub_week(conn, gen_week) -> db.Week:
+    db.set_week_status(conn, gen_week.id, WeekStatus.PUBLISHED)
+    return db.get_week_by_id(conn, gen_week.id)
+
+
+def _snapshot(conn, week_id: int) -> tuple:
+    """Wszystko, co clear_schedule mógłby zmienić (do sprawdzania „nic nie zmienione”)."""
+    return (week_row(conn, week_id), assignments_rows(conn, week_id), db.load_schedule(conn, week_id).empty_reasons,
+            db.load_preferences(conn, week_id), table_count(conn, "preference_cells", week_id))
+
+
+def test_clear_generated_removes_assignments_and_empty_shifts(conn, gen_week):
+    assert table_count(conn, "assignments", gen_week.id) > 0 and table_count(conn, "empty_shifts", gen_week.id) == 1
+    db.clear_schedule(conn, gen_week.id, expected_revision=gen_week.schedule_revision)
+    assert table_count(conn, "assignments", gen_week.id) == 0
+    assert table_count(conn, "empty_shifts", gen_week.id) == 0
+    assert not db.has_schedule(conn, gen_week.id)
+
+
+def test_clear_keeps_preferences_and_cells(conn, gen_week, staff_ids):
+    before = db.load_preferences(conn, gen_week.id)
+    cells = table_count(conn, "preference_cells", gen_week.id)
+    db.clear_schedule(conn, gen_week.id, expected_revision=gen_week.schedule_revision)
+    assert db.load_preferences(conn, gen_week.id) == before
+    assert set(before) == {staff_ids[0], staff_ids[1]} and before[staff_ids[0]].note == "wolę rano"
+    assert table_count(conn, "preference_cells", gen_week.id) == cells == 2 * len(ALL_SLOTS)
+
+
+def test_clear_generated_resets_week_row_and_returns_previous_status(conn, gen_week):
+    assert week_row(conn, gen_week.id)["generated_at"] is not None
+    previous = db.clear_schedule(conn, gen_week.id, expected_revision=gen_week.schedule_revision)
+    row = week_row(conn, gen_week.id)
+    assert previous is WeekStatus.GENERATED
+    assert row["status"] == "COLLECTING"
+    assert row["generated_at"] is None and row["solver_status"] is None
+    assert row["changed_after_publish"] == 0
+    assert row["schedule_revision"] == gen_week.schedule_revision + 1
+    assert row["withdrawals"] == 0  # nic nie było rozesłane
+    assert row["published_version"] == 0
+
+
+def test_clear_published_counts_withdrawal_and_keeps_version(conn, pub_week):
+    assert pub_week.published_version == 1
+    previous = db.clear_schedule(conn, pub_week.id, expected_revision=pub_week.schedule_revision)
+    row = week_row(conn, pub_week.id)
+    assert previous is WeekStatus.PUBLISHED
+    assert row["status"] == "COLLECTING"
+    assert row["withdrawals"] == 1
+    assert row["published_version"] == 1
+    assert row["schedule_revision"] == pub_week.schedule_revision + 1
+    assert table_count(conn, "assignments", pub_week.id) == 0
+
+
+def test_clear_published_with_unsent_correction_resets_changed_flag(conn, pub_week, staff_ids):
+    db.set_slot(conn, pub_week.id, TUE_M, [staff_ids[0], staff_ids[1]])
+    corrected = db.get_week_by_id(conn, pub_week.id)
+    assert corrected.needs_resend
+    db.clear_schedule(conn, pub_week.id, expected_revision=corrected.schedule_revision)
+    after = db.get_week_by_id(conn, pub_week.id)
+    assert after.status is WeekStatus.COLLECTING and not after.changed_after_publish and not after.needs_resend
+    assert week_row(conn, pub_week.id)["withdrawals"] == 1
+
+
+def test_clear_week_starting_today_is_locked_and_unchanged(conn, staff_ids):
+    week = generate_week(conn, WEEK_M1, make_rotation_schedule(staff_ids))  # WEEK_M1 == TODAY (poniedziałek)
+    before = _snapshot(conn, week.id)
+    with pytest.raises(db.ScheduleLocked):
+        db.clear_schedule(conn, week.id, expected_revision=week.schedule_revision)
+    assert _snapshot(conn, week.id) == before
+
+
+def test_clear_published_past_week_is_locked_and_unchanged(conn, staff_ids):
+    week = publish_week(conn, WEEK_M2, make_rotation_schedule(staff_ids))
+    before = _snapshot(conn, week.id)
+    with pytest.raises(db.ScheduleLocked):
+        db.clear_schedule(conn, week.id, expected_revision=week.schedule_revision)
+    assert _snapshot(conn, week.id) == before
+
+
+def test_clear_uses_given_today_for_lock(conn, gen_week):
+    with pytest.raises(db.ScheduleLocked):
+        db.clear_schedule(conn, gen_week.id, expected_revision=gen_week.schedule_revision, today=WEEK)
+    assert db.get_week_by_id(conn, gen_week.id).status is WeekStatus.GENERATED
+    db.clear_schedule(conn, gen_week.id, expected_revision=gen_week.schedule_revision,
+                      today=WEEK - timedelta(days=1))  # niedziela przed tygodniem: jeszcze wolno
+    assert db.get_week_by_id(conn, gen_week.id).status is WeekStatus.COLLECTING
+
+
+def test_clear_with_stale_revision_raises_state_changed_and_keeps_schedule(conn, gen_week):
+    before = _snapshot(conn, gen_week.id)
+    with pytest.raises(db.StateChanged):
+        db.clear_schedule(conn, gen_week.id, expected_revision=gen_week.schedule_revision - 1)
+    assert _snapshot(conn, gen_week.id) == before
+
+
+@pytest.mark.parametrize("status", [WeekStatus.DRAFT, WeekStatus.COLLECTING])
+def test_clear_without_schedule_status_raises_state_changed(conn, staff_ids, status):
+    week = db.get_or_create_week(conn, WEEK)
+    if status is WeekStatus.COLLECTING:
+        db.set_week_status(conn, week.id, WeekStatus.COLLECTING)
+    _save_answers(conn, week.id, staff_ids)
+    week = db.get_week_by_id(conn, week.id)
+    before = _snapshot(conn, week.id)
+    with pytest.raises(db.StateChanged):
+        db.clear_schedule(conn, week.id, expected_revision=week.schedule_revision)
+    assert _snapshot(conn, week.id) == before
+
+
+def test_clear_unknown_week_raises_key_error(conn):
+    with pytest.raises(KeyError):
+        db.clear_schedule(conn, 999, expected_revision=0)
+
+
+@pytest.mark.parametrize("status", [WeekStatus.DRAFT, WeekStatus.COLLECTING, WeekStatus.GENERATED])
+def test_trigger_still_blocks_set_week_status_rollback_from_published(conn, pub_week, status):
+    with pytest.raises(db.InvalidStatusChange):
+        db.set_week_status(conn, pub_week.id, status)
+    assert db.get_week_by_id(conn, pub_week.id).status is WeekStatus.PUBLISHED
+    assert week_row(conn, pub_week.id)["withdrawals"] == 0
+
+
+def test_trigger_blocks_direct_status_update_without_withdrawal(conn, pub_week):
+    with pytest.raises(sqlite3.IntegrityError):
+        with conn:
+            conn.execute("UPDATE weeks SET status = 'COLLECTING' WHERE id = ?", (pub_week.id,))
+    assert db.get_week_by_id(conn, pub_week.id).status is WeekStatus.PUBLISHED
+
+
+def test_trigger_blocks_status_update_that_keeps_withdrawals_equal(conn, pub_week):
+    with pytest.raises(sqlite3.IntegrityError):
+        with conn:
+            conn.execute("UPDATE weeks SET status = 'DRAFT', withdrawals = withdrawals WHERE id = ?", (pub_week.id,))
+    assert db.get_week_by_id(conn, pub_week.id).status is WeekStatus.PUBLISHED
+
+
+def test_trigger_blocks_status_update_that_decreases_withdrawals(conn, pub_week):
+    """Specyfikacja: PUBLISHED -> inny status tylko, gdy ten sam UPDATE ZWIĘKSZA withdrawals."""
+    with pytest.raises(sqlite3.IntegrityError):
+        with conn:
+            conn.execute("UPDATE weeks SET status = 'DRAFT', withdrawals = withdrawals - 1 WHERE id = ?",
+                         (pub_week.id,))
+    assert db.get_week_by_id(conn, pub_week.id).status is WeekStatus.PUBLISHED
+
+
+def test_trigger_allows_status_update_that_increases_withdrawals(conn, pub_week):
+    with conn:
+        conn.execute("UPDATE weeks SET status = 'COLLECTING', withdrawals = withdrawals + 1 WHERE id = ?",
+                     (pub_week.id,))
+    assert db.get_week_by_id(conn, pub_week.id).status is WeekStatus.COLLECTING
+
+
+def test_second_withdrawal_after_republishing(conn, pub_week, staff_ids):
+    db.clear_schedule(conn, pub_week.id, expected_revision=pub_week.schedule_revision)
+    week = generate_week(conn, WEEK, make_rotation_schedule(staff_ids))
+    db.set_week_status(conn, week.id, WeekStatus.PUBLISHED)
+    republished = db.get_week_by_id(conn, week.id)
+    assert republished.status is WeekStatus.PUBLISHED and republished.published_version == 2
+
+    previous = db.clear_schedule(conn, week.id, expected_revision=republished.schedule_revision)
+
+    row = week_row(conn, week.id)
+    assert previous is WeekStatus.PUBLISHED
+    assert (row["status"], row["withdrawals"], row["published_version"]) == ("COLLECTING", 2, 2)
+
+
+def test_clear_generated_after_earlier_withdrawal_does_not_count_again(conn, pub_week, staff_ids):
+    db.clear_schedule(conn, pub_week.id, expected_revision=pub_week.schedule_revision)
+    week = generate_week(conn, WEEK, make_rotation_schedule(staff_ids))
+    db.clear_schedule(conn, week.id, expected_revision=week.schedule_revision)
+    assert week_row(conn, week.id)["withdrawals"] == 1
+
+
+def test_withdrawn_week_no_longer_counts_in_history(conn, pub_week, staff_ids):
+    nxt = WEEK + timedelta(days=7)
+    before = db.build_history(conn, nxt)
+    assert before.prev_sunday_evening  # niedzielny wieczór z rozesłanego grafiku
+    db.clear_schedule(conn, pub_week.id, expected_revision=pub_week.schedule_revision)
+    after = db.build_history(conn, nxt)
+    assert after.prev_sunday_evening == frozenset()
+    assert after.weekend_shift_counts == {}  # w oknie nie ma już żadnego rozesłanego tygodnia
+
+
+# --- migracja v2 -> v3 ---------------------------------------------------------------
+
+V2_WEEKS = """
+CREATE TABLE weeks (
+    id                      INTEGER PRIMARY KEY,
+    week_start              TEXT NOT NULL UNIQUE,
+    status                  TEXT NOT NULL DEFAULT 'DRAFT'
+                            CHECK (status IN ('DRAFT', 'COLLECTING', 'GENERATED', 'PUBLISHED')),
+    collecting_started_at   TEXT,
+    generated_at            TEXT,
+    published_at            TEXT,
+    solver_status           TEXT,
+    published_version       INTEGER NOT NULL DEFAULT 0,
+    schedule_revision       INTEGER NOT NULL DEFAULT 0,
+    changed_after_publish   INTEGER NOT NULL DEFAULT 0 CHECK (changed_after_publish IN (0, 1))
+);
+CREATE TRIGGER weeks_published_is_final
+BEFORE UPDATE OF status ON weeks
+WHEN OLD.status = 'PUBLISHED' AND NEW.status <> 'PUBLISHED'
+BEGIN
+    SELECT RAISE(ABORT, 'opublikowany tydzień nie może wrócić do wcześniejszego statusu');
+END;
+INSERT INTO weeks (week_start, status, generated_at, solver_status, published_version, schedule_revision)
+    VALUES ('2026-11-30', 'PUBLISHED', '2026-11-20T10:00:00+00:00', 'OPTIMAL', 1, 3),
+           ('2026-12-07', 'PUBLISHED', '2026-11-27T10:00:00+00:00', 'OPTIMAL', 2, 5);
+PRAGMA user_version = 2;
+"""
+
+
+@pytest.fixture
+def v2_db(db_path):
+    raw = sqlite3.connect(db_path)
+    raw.executescript(V2_WEEKS)
+    raw.close()
+    return db_path
+
+
+def _trigger_sql(conn) -> str:
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'weeks_published_is_final'")
+    return row.fetchone()[0]
+
+
+def test_migration_v2_adds_withdrawals_column_and_bumps_version(v2_db):
+    conn = db.connect(v2_db)
+    try:
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(weeks)")}
+        assert "withdrawals" in columns
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3 == db.SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+def test_migration_v2_replaces_trigger_with_withdrawal_aware_one(v2_db):
+    conn = db.connect(v2_db)
+    try:
+        assert "withdrawals" in _trigger_sql(conn)
+        triggers = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"
+                                " AND name = 'weeks_published_is_final'").fetchone()[0]
+        assert triggers == 1
+    finally:
+        conn.close()
+
+
+def test_migration_v2_keeps_data(v2_db):
+    conn = db.connect(v2_db)
+    try:
+        cur, nxt = db.get_week(conn, WEEK_M1), db.get_week(conn, WEEK)
+        assert (cur.status, cur.published_version, cur.schedule_revision) == (WeekStatus.PUBLISHED, 1, 3)
+        assert (nxt.status, nxt.published_version, nxt.schedule_revision) == (WeekStatus.PUBLISHED, 2, 5)
+        assert week_row(conn, nxt.id)["withdrawals"] == 0
+        assert week_row(conn, nxt.id)["solver_status"] == "OPTIMAL"
+    finally:
+        conn.close()
+
+
+def test_migrated_db_allows_clear_and_still_blocks_rollback(v2_db):
+    conn = db.connect(v2_db)
+    try:
+        cur, nxt = db.get_week(conn, WEEK_M1), db.get_week(conn, WEEK)
+        with pytest.raises(db.InvalidStatusChange):
+            db.set_week_status(conn, nxt.id, WeekStatus.GENERATED)
+        assert db.clear_schedule(conn, nxt.id, expected_revision=5) is WeekStatus.PUBLISHED
+        assert week_row(conn, nxt.id)["withdrawals"] == 1
+        assert db.get_week_by_id(conn, nxt.id).status is WeekStatus.COLLECTING
+        assert db.get_week_by_id(conn, cur.id).status is WeekStatus.PUBLISHED
+    finally:
+        conn.close()
+
+
+def test_init_db_twice_keeps_single_current_trigger(v2_db):
+    conn = db.connect(v2_db)
+    try:
+        db.init_db(conn)
+        db.init_db(conn)
+        assert "withdrawals" in _trigger_sql(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# E. Odłączanie Telegramu (db.unlink_telegram) i uwaga ze szkicu przy zapisie preferencji
+# =============================================================================
+
+
+def test_unlink_telegram_returns_chat_id_and_clears_link(conn, staff_ids):
+    link_telegram(conn, staff_ids[0], 5001)
+    assert db.unlink_telegram(conn, staff_ids[0]) == 5001
+    assert staff_ids[0] not in db.telegram_chat_ids(conn)
+    assert staff_ids[0] not in db.telegram_usernames(conn)
+    assert db.employee_by_telegram(conn, 5001) is None
+    row = conn.execute("SELECT telegram_user_id, telegram_chat_id FROM employees WHERE id = ?",
+                       (staff_ids[0],)).fetchone()
+    assert tuple(row) == (None, None)
+
+
+def test_unlink_telegram_without_link_returns_none(conn, staff_ids):
+    assert db.unlink_telegram(conn, staff_ids[0]) is None
+
+
+def test_unlink_telegram_unknown_employee_raises_key_error(conn):
+    with pytest.raises(KeyError):
+        db.unlink_telegram(conn, 999)
+
+
+def test_unlink_telegram_touches_only_that_employee(conn, staff_ids):
+    link_telegram(conn, staff_ids[0], 5001)
+    link_telegram(conn, staff_ids[1], 5002)
+    db.unlink_telegram(conn, staff_ids[0])
+    assert db.telegram_chat_ids(conn) == {staff_ids[1]: 5002}
+
+
+def test_unlinked_account_can_be_linked_again(conn, staff_ids):
+    link_telegram(conn, staff_ids[0], 5001)
+    db.unlink_telegram(conn, staff_ids[0])
+    link_telegram(conn, staff_ids[0], 5001)
+    assert db.telegram_chat_ids(conn) == {staff_ids[0]: 5001}
+    assert db.employee_by_telegram(conn, 5001).id == staff_ids[0]
+
+
+def test_save_preferences_with_note_draft_uses_draft(conn, staff_ids):
+    week = db.get_or_create_week(conn, WEEK)
+    db.save_note_draft(conn, week.id, staff_ids[0], "ze szkicu")
+    note = db.save_preferences(conn, week.id, Preferences(staff_ids[0], grid={}, note="z obiektu"),
+                               use_note_draft=True)
+    assert note == "ze szkicu"
+    assert db.load_preferences(conn, week.id)[staff_ids[0]].note == "ze szkicu"
+    assert db.note_draft(conn, week.id, staff_ids[0]) == ""
+
+
+def test_save_preferences_with_note_draft_but_no_draft_saves_empty_note(conn, staff_ids):
+    week = db.get_or_create_week(conn, WEEK)
+    note = db.save_preferences(conn, week.id, Preferences(staff_ids[0], grid={}, note="z obiektu"),
+                               use_note_draft=True)
+    assert note == "" and db.load_preferences(conn, week.id)[staff_ids[0]].note == ""
+
+
+def test_save_preferences_without_flag_uses_prefs_note(conn, staff_ids):
+    week = db.get_or_create_week(conn, WEEK)
+    db.save_note_draft(conn, week.id, staff_ids[0], "ze szkicu")
+    note = db.save_preferences(conn, week.id, Preferences(staff_ids[0], grid={}, note="z obiektu"))
+    assert note == "z obiektu"
+    assert db.load_preferences(conn, week.id)[staff_ids[0]].note == "z obiektu"

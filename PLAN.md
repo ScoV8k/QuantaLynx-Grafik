@@ -119,6 +119,9 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
   - przycisk „Przypomnij” w panelu (ponowna siatka dla powiązanych bez odpowiedzi) i „Roześlij ponownie” (ta sama wersja, bez zmiany numeru);
   - zdjęcia grafiku bez podpisu (poprawkę widać na obrazku); `/grafik` = bieżący tydzień, `/nastepny` = kolejny; w trakcie poprawki komunikat zamiast grafiku;
   - bot obsługuje aktualizacje równolegle (solver po ostatniej odpowiedzi nie blokuje kliknięć).
+  - aktualizacje jednej osoby po kolei (blokada w `user_data`), uwaga ze szkicu czytana w transakcji zapisu preferencji;
+  - menadżerka może odłączyć konto Telegram (bot informuje tę osobę);
+  - „Wyczyść grafik” dla tygodnia, który się nie zaczął: przydziały znikają, preferencje zostają, tydzień wraca do zbierania; rozesłany grafik jest wycofywany (licznik `withdrawals` + trigger, przestaje liczyć się do historii, bot informuje pracowników); zablokowane, gdy kolejny tydzień ma już grafik.
 
 ## Etap 7: Domknięcie (~1 h)
 - Uruchomienie od zera na czystym klonie zgodnie z README.

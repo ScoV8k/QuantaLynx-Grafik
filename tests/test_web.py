@@ -523,6 +523,8 @@ class FakeNotifier:
         self.grids: list[tuple] = []
         self.schedules: list[tuple] = []
         self.linked: list[int] = []
+        self.withdrawn: list[tuple] = []
+        self.unlinked: list[int] = []
 
     def _report(self, recipients) -> Report:
         if self.error is not None:
@@ -541,6 +543,15 @@ class FakeNotifier:
     def account_linked(self, employee_id):
         self.linked.append(employee_id)
         return self.link_report
+
+    def schedule_withdrawn(self, week_id, recipients):
+        self.withdrawn.append((week_id, dict(recipients)))
+        return self._report(recipients)
+
+    def account_unlinked(self, chat_id):
+        self.unlinked.append(chat_id)
+        if self.error is not None:
+            raise self.error
 
 
 def _link(db_path, pairs: dict[int, int]) -> None:
@@ -924,3 +935,258 @@ def test_resend_button_hidden_before_publish(demo, db_path):
     _link(db_path, {ids[0]: 2001})
     client.app.state.notifier = FakeNotifier()
     assert "/wyslij-ponownie" not in client.get("/tydzien").text
+
+
+# --- czyszczenie grafiku (/tydzien/{id}/wyczysc) ------------------------------------------
+
+
+def _db_state(db_path, week_id: int) -> tuple[WeekStatus, int, int]:
+    """(status, liczba przydziałów, liczba odpowiedzi) tygodnia."""
+    conn = db.connect(db_path)
+    try:
+        week = db.get_week_by_id(conn, week_id)
+        assignments = conn.execute("SELECT COUNT(*) FROM assignments WHERE week_id = ?", (week_id,)).fetchone()[0]
+        return week.status, assignments, len(db.load_preferences(conn, week_id))
+    finally:
+        conn.close()
+
+
+def _week_html(client, start=PLANNED) -> str:
+    return html_lib.unescape(client.get(f"/tydzien?od={start.isoformat()}").text)
+
+
+def _clear_form(html: str) -> str:
+    match = re.search(r'<form[^>]*action="/tydzien/\d+/wyczysc"[^>]*>', html)
+    assert match, "brak formularza „Wyczyść grafik”"
+    return match.group(0)
+
+
+def test_clear_generated_week_without_notification(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    assert kind == "ok" and "wyczyszczony" in text and "wycofani" not in text
+    assert fake.withdrawn == []
+    assert _db_state(db_path, week_id)[:2] == (WeekStatus.COLLECTING, 0)
+
+
+def test_clear_keeps_answers_from_simulator(demo, db_path):
+    client, week_id, ids = demo
+    client.post(f"/tydzien/{week_id}/start")
+    client.post("/symulator", data={"employee": str(ids[0]), "c_0_MORNING": "CANNOT"})
+    client.post(f"/tydzien/{week_id}/zamknij")
+    client.post(f"/tydzien/{week_id}/wyczysc")
+    assert _db_state(db_path, week_id) == (WeekStatus.COLLECTING, 0, 1)
+
+
+def test_clear_published_without_bot_asks_to_inform_staff(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    assert kind == "ok" and "wyczyszczony" in text and "poinformuj" in text
+    assert _db_state(db_path, week_id)[:2] == (WeekStatus.COLLECTING, 0)
+
+
+def test_clear_published_without_linked_asks_to_inform_in_person(demo, db_path):
+    client, week_id, _ = published(demo, db_path)
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    assert kind == "ok" and "Nikt nie ma Telegrama" in text
+    assert fake.withdrawn == []
+
+
+def test_clear_published_notifies_linked_and_lists_unlinked(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    names = _names(db_path)
+    assert fake.withdrawn == [(week_id, {ids[0]: 2001, ids[1]: 2002})]
+    assert kind == "ok"
+    assert "dostało 2 z 2" in text
+    tail = text.split("bez Telegrama")[1]
+    assert all(names[i] in tail for i in ids[2:])
+    assert names[ids[0]] not in tail and names[ids[1]] not in tail
+    assert _db_state(db_path, week_id)[0] is WeekStatus.COLLECTING
+
+
+def test_clear_published_all_linked_has_no_unlinked_list(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {i: 3000 + i for i in ids})
+    client.app.state.notifier = FakeNotifier()
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    assert kind == "ok" and f"{len(ids)} z {len(ids)}" in text and "bez Telegrama" not in text
+
+
+def test_clear_published_partial_failure_shows_error(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    client.app.state.notifier = FakeNotifier(fail={ids[1]: "zablokował(a) bota"})
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    names = _names(db_path)
+    assert kind == "err"
+    assert "1 z 2" in text
+    assert f"nie dotarło do: {names[ids[1]]} (zablokował(a) bota)" in text
+    assert _db_state(db_path, week_id)[:2] == (WeekStatus.COLLECTING, 0)
+
+
+def test_clear_published_notifier_error_still_clears(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier(error=TIMEOUT)
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0]
+    assert kind == "err" and "wyczyszczony" in text and "przekroczono czas" in text
+    assert _db_state(db_path, week_id)[:2] == (WeekStatus.COLLECTING, 0)
+
+
+def test_clear_current_week_shows_error_and_keeps_schedule(demo, db_path):
+    client, _, _ = demo
+    conn = db.connect(db_path)
+    current = db.get_week(conn, TODAY)
+    conn.close()
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    kind, _ = _toasts(client.post(f"/tydzien/{current.id}/wyczysc"))[0]
+    assert kind == "err"
+    status_, assignments, _ = _db_state(db_path, current.id)
+    assert status_ is WeekStatus.PUBLISHED and assignments > 0
+    assert fake.withdrawn == []
+
+
+def test_clear_draft_week_shows_error(demo, db_path):
+    client, week_id, _ = demo
+    assert _toasts(client.post(f"/tydzien/{week_id}/wyczysc"))[0][0] == "err"
+    assert status(db_path, week_id) is WeekStatus.DRAFT
+
+
+def test_clear_unknown_week_shows_error(client):
+    assert _toasts(client.post("/tydzien/999/wyczysc"))[0][0] == "err"
+
+
+def test_clear_button_for_generated_week(demo, db_path):
+    client, week_id, _ = generated(demo, db_path)
+    html = _week_html(client)
+    form = _clear_form(html)
+    assert f"/tydzien/{week_id}/wyczysc" in form and "data-confirm" in form
+    assert "wycofany" not in form
+    assert "Wyczyść grafik" in html
+
+
+def test_clear_button_for_published_week_warns_about_withdrawal(demo, db_path):
+    client, week_id, _ = published(demo, db_path)
+    form = _clear_form(_week_html(client))
+    assert f"/tydzien/{week_id}/wyczysc" in form
+    assert "wycofany" in form
+
+
+@pytest.mark.parametrize("step", ["draft", "collecting"])
+def test_clear_button_hidden_without_schedule(demo, step):
+    client, week_id, _ = demo
+    if step == "collecting":
+        client.post(f"/tydzien/{week_id}/start")
+    assert "/wyczysc" not in _week_html(client)
+
+
+def test_clear_button_hidden_for_current_week(demo):
+    client, _, _ = demo
+    assert "/wyczysc" not in _week_html(client, TODAY)
+
+
+def test_simulator_works_again_after_clear(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    client.post(f"/tydzien/{week_id}/wyczysc")
+    r = client.post("/symulator", data={"employee": str(ids[0])})
+    assert ("ok", "Preferencje zapisane") in toasts(r.text)
+
+
+# --- odłączanie Telegramu (/pracownicy/{id}/odlacz-telegram) ------------------------------
+
+
+def _chat_ids(db_path) -> dict[int, int]:
+    conn = db.connect(db_path)
+    try:
+        return db.telegram_chat_ids(conn)
+    finally:
+        conn.close()
+
+
+def test_unlink_without_bot_unlinks(demo, db_path):
+    client, _, ids = demo
+    _link(db_path, {ids[0]: 2001, ids[1]: 2002})
+    kind, text = _toasts(client.post(f"/pracownicy/{ids[0]}/odlacz-telegram"))[0]
+    assert (kind, text) == ("ok", "Telegram odłączony")
+    assert _chat_ids(db_path) == {ids[1]: 2002}
+
+
+def test_unlink_with_bot_informs_the_account(demo, db_path):
+    client, _, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    assert ("ok", "Telegram odłączony") in _toasts(client.post(f"/pracownicy/{ids[0]}/odlacz-telegram"))
+    assert fake.unlinked == [2001]
+    assert _chat_ids(db_path) == {}
+
+
+def test_unlink_notifier_error_does_not_undo_unlink(demo, db_path):
+    client, _, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier(error=RuntimeError("brak sieci"))
+    kind, text = _toasts(client.post(f"/pracownicy/{ids[0]}/odlacz-telegram"))[0]
+    assert kind == "ok" and "odłączony" in text and "nie wysłał" in text
+    assert _chat_ids(db_path) == {}
+
+
+def test_unlink_not_linked_employee_shows_error(demo, db_path):
+    client, _, ids = demo
+    fake = FakeNotifier()
+    client.app.state.notifier = fake
+    assert _toasts(client.post(f"/pracownicy/{ids[0]}/odlacz-telegram"))[0][0] == "err"
+    assert fake.unlinked == []
+
+
+def test_unlink_unknown_employee_shows_error(client):
+    assert _toasts(client.post("/pracownicy/999/odlacz-telegram"))[0][0] == "err"
+
+
+def test_unlink_button_only_for_linked(demo, db_path):
+    client, _, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    html = client.get("/pracownicy").text
+    assert f"/pracownicy/{ids[0]}/odlacz-telegram" in html
+    assert all(f"/pracownicy/{i}/odlacz-telegram" not in html for i in ids[1:])
+    assert "Odłącz" in html
+
+
+def test_unlink_button_disappears_after_unlink(demo, db_path):
+    client, _, ids = demo
+    _link(db_path, {ids[0]: 2001})
+    client.post(f"/pracownicy/{ids[0]}/odlacz-telegram")
+    assert "/odlacz-telegram" not in client.get("/pracownicy").text
+
+
+# --- komunikaty przy błędzie notifiera (poprawki z recenzji) ---------------------------------
+
+
+def test_resend_notifier_error_message_starts_with_resend_failed(demo, db_path):
+    client, week_id, ids = published(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier(error=RuntimeError("brak sieci"))
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/wyslij-ponownie"))[0]
+    assert kind == "err"
+    assert text.startswith("Ponowne wysłanie grafiku nie powiodło się")
+    assert "brak sieci" in text
+
+
+def test_publish_notifier_error_message_says_published_but_not_sent(demo, db_path):
+    client, week_id, ids = generated(demo, db_path)
+    _link(db_path, {ids[0]: 2001})
+    client.app.state.notifier = FakeNotifier(error=RuntimeError("brak sieci"))
+    kind, text = _toasts(client.post(f"/tydzien/{week_id}/rozeslij", data={"ack": "1"}))[0]
+    assert kind == "err"
+    assert text.startswith("Grafik opublikowany (wersja 1), ale wysyłka nie powiodła się")
+    assert text.count("nie powiodła się") == 1 and "brak sieci" in text

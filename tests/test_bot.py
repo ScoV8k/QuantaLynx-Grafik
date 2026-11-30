@@ -338,7 +338,9 @@ def test_send_grids_marks_note_when_draft_exists(conn, settings, ids, collecting
 def test_send_grids_reminder_text(settings, ids, collecting):
     fake = FakeBot()
     asyncio.run(bot.send_grids(fake, settings, collecting.id, recipients(ids, 0), reminder=True))
-    assert "Przypomnienie" in fake.messages[0].text
+    # przypomnienie to sam tytuł („Preferencje na …”) i siatka
+    assert fake.messages[0].text == "<b>Preferencje na 7–13 grudnia 2026</b>"
+    assert fake.messages[0].reply_markup is not None
 
 
 # --- account_linked ----------------------------------------------------------------
@@ -348,7 +350,7 @@ def test_account_linked_sends_greeting_and_grid_while_collecting(settings, ids, 
     fake = FakeBot()
     report = asyncio.run(bot.account_linked(fake, settings, ids[0]))
     assert [m.chat_id for m in fake.messages] == [CHAT[0], CHAT[0]]
-    assert "Konto powiązane" in fake.messages[0].text
+    assert "Ala Testowa" in fake.messages[0].text
     assert fake.messages[1].reply_markup is not None
     assert report is not None and report.sent == [ids[0]] and report.failed == {}
 
@@ -363,7 +365,7 @@ def test_account_linked_only_greeting_when_not_collecting(conn, settings, ids):
     db.get_or_create_week(conn, WEEK)  # DRAFT
     fake = FakeBot()
     report = asyncio.run(bot.account_linked(fake, settings, ids[0]))
-    assert len(fake.messages) == 1 and "Konto powiązane" in fake.messages[0].text
+    assert len(fake.messages) == 1 and "Ala Testowa" in fake.messages[0].text
     assert report is None
 
 
@@ -446,17 +448,16 @@ def test_notifier_timeout_raises_notify_timeout_and_cancels(settings, monkeypatc
 
 def test_start_linked_with_open_week_sends_grid(settings, ids, collecting):
     chat, _ = command(settings, CHAT[0], bot.cmd_start)
-    assert len(chat.sent) == 2
-    assert "Ala Testowa" in chat.sent[0]
-    assert submit_of(chat.markups[1]) == ui.Submit(collecting.id, ui.EMPTY_GRID)
-    assert selected_brush(chat.markups[1]) == ui.DEFAULT_BRUSH
+    assert len(chat.sent) == 1  # sama siatka, bez powitania
+    assert submit_of(chat.markups[0]) == ui.Submit(collecting.id, ui.EMPTY_GRID)
+    assert selected_brush(chat.markups[0]) == ui.DEFAULT_BRUSH
 
 
 def test_start_linked_with_open_week_shows_note_draft(conn, settings, ids, collecting):
     cycle.save_note_draft(conn, collecting.id, ids[0], "w piątek od 17")
     chat, _ = command(settings, CHAT[0], bot.cmd_start)
-    assert "w piątek od 17" in chat.sent[1]
-    assert "Zmień" in chat.markups[1].inline_keyboard[8][0].text
+    assert "w piątek od 17" in chat.sent[0]
+    assert "Zmień" in chat.markups[0].inline_keyboard[8][0].text
 
 
 def test_start_linked_after_submission_sends_no_grid(conn, settings, ids, collecting):
@@ -477,7 +478,7 @@ def test_start_with_pending_request_says_it_waits(conn, settings, ids):
     db.create_link_request(conn, STRANGER, STRANGER, None, ids[4])
     chat, _ = command(settings, STRANGER, bot.cmd_start)
     assert len(chat.sent) == 1
-    assert "czeka na potwierdzenie" in chat.sent[0] and "Ewa Przykładowa" in chat.sent[0]
+    assert "potwierdzenie" in chat.sent[0] and "Ewa Przykładowa" in chat.sent[0]
 
 
 def test_start_unlinked_lists_only_free_names(settings, ids):
@@ -492,7 +493,7 @@ def test_start_unlinked_without_free_names(conn, settings):
     for e, chat_id in zip(employees, (2001, 2002)):
         link_telegram(conn, e.id, chat_id)
     chat, _ = command(settings, STRANGER, bot.cmd_start)
-    assert chat.sent == ["Nie ma wolnych nazwisk do wyboru. Poproś menadżerkę o dodanie Cię w panelu."]
+    assert len(chat.sent) == 1 and "nazwisk" in chat.sent[0] and chat.markups == [None]
     assert chat.markups == [None]
 
 
@@ -513,7 +514,7 @@ def test_schedule_shows_current_week_photo_without_caption(conn, settings, ids, 
 def test_schedule_ignores_published_next_week(conn, settings, ids, published, images):
     chat, _ = command(settings, CHAT[0], bot.cmd_schedule)
     assert chat.photos == [] and images == []
-    assert chat.sent == ["Na ten tydzień nie ma jeszcze rozesłanego grafiku."]
+    assert chat.sent == ["Brak grafiku na ten tydzień."]
 
 
 def test_schedule_when_current_week_is_being_corrected(conn, settings, ids, images):
@@ -570,7 +571,7 @@ def test_next_schedule_while_collecting_no_hint_after_answer(conn, settings, ids
 def test_schedule_no_hint_when_collecting_is_for_other_week(settings, ids, collecting, images):
     """Zbieranie trwa na kolejny tydzień: /grafik (bieżący) nie dopisuje prośby o preferencje."""
     chat, _ = command(settings, CHAT[0], bot.cmd_schedule)
-    assert chat.sent == ["Na ten tydzień nie ma jeszcze rozesłanego grafiku."]
+    assert chat.sent == ["Brak grafiku na ten tydzień."]
 
 
 def test_next_schedule_when_being_corrected(conn, settings, ids, published, images):
@@ -657,12 +658,14 @@ def test_submit_click_saves_preferences_and_shows_summary(conn, settings, ids, c
     assert db.note_draft(conn, collecting.id, ids[0]) == ""
 
 
-def test_second_submit_is_rejected_and_keeps_first_answer(conn, settings, ids, collecting):
+def test_second_submit_gets_short_toast_and_keeps_first_answer(conn, settings, ids, collecting):
+    """Powtórne „Wyślij” (np. ze starszej siatki): krótki toast bez alertu, klawiatura zdjęta, bez zapisu."""
     click(settings, CHAT[0], ui.submit_data(collecting.id, GRID))
     query, _ = click(settings, CHAT[0], ui.submit_data(collecting.id, "2" * len(ALL_SLOTS)))
     text, alert = query.answers[-1]
-    assert alert and "już wysłane" in text
-    assert query.markups == [None]  # klawiatura zdjęta
+    assert not alert and "wysłane" in text.lower()
+    assert query.markups == [None]
+    assert db.load_preferences(conn, collecting.id)[ids[0]].grid == ui.grid_to_availability(GRID)
     assert db.load_preferences(conn, collecting.id)[ids[0]].grid == ui.grid_to_availability(GRID)
 
 
@@ -751,7 +754,7 @@ def _start_note(settings, collecting, brush: str = "1", grid: str = GRID) -> tup
 
 def test_add_note_click_turns_grid_into_prompt(settings, ids, collecting):
     query, user_data = _start_note(settings, collecting)
-    assert user_data == {"note": {"week": collecting.id, "brush": "1", "grid": GRID}}
+    assert user_data["note"] == {"week": collecting.id, "brush": "1", "grid": GRID}
     assert query.edits == [ui.note_prompt()]
     assert query.edit_markups == [None]
     assert query.answers == [(None, False)]
@@ -793,7 +796,7 @@ def test_empty_note_text_removes_draft_and_returns_grid(conn, settings, ids, col
     _, user_data = _start_note(settings, collecting)
     chat, user_data = command(settings, CHAT[0], bot.on_text, "   ", user_data)
     assert db.note_draft(conn, collecting.id, ids[0]) == ""
-    assert "usunięto" in chat.sent[0]
+    assert len(chat.sent) == 1 and "Uwaga" not in chat.sent[0]  # siatka wraca bez uwagi
     assert "Dodaj" in chat.markups[-1].inline_keyboard[8][0].text
     assert "note" not in user_data
 
@@ -802,7 +805,7 @@ def test_text_outside_note_mode_is_not_saved(conn, settings, ids, collecting):
     chat, user_data = command(settings, CHAT[0], bot.on_text, "dzień dobry")
     assert len(chat.sent) == 1 and "Nie rozumiem" in chat.sent[0]
     assert db.note_draft(conn, collecting.id, ids[0]) == ""
-    assert user_data == {}
+    assert "note" not in user_data
 
 
 def test_note_text_after_collecting_closed_shows_reason(conn, settings, ids, collecting):
@@ -818,7 +821,7 @@ def test_cancel_returns_grid_without_changing_note(conn, settings, ids, collecti
     cycle.save_note_draft(conn, collecting.id, ids[0], "pierwsza")
     _, user_data = _start_note(settings, collecting, brush="0", grid=GRID)
     chat, user_data = command(settings, CHAT[0], bot.cmd_cancel, "/anuluj", user_data)
-    assert chat.sent[0] == "Uwaga bez zmian."
+    assert len(chat.sent) == 1 and "pierwsza" in chat.sent[0]  # siatka wraca z dotychczasową uwagą
     assert db.note_draft(conn, collecting.id, ids[0]) == "pierwsza"
     assert submit_of(chat.markups[-1]) == ui.Submit(collecting.id, GRID)
     assert selected_brush(chat.markups[-1]) == "0"
@@ -853,3 +856,304 @@ def test_build_application_handles_updates_concurrently():
     """Liczenie grafiku po ostatniej odpowiedzi nie może blokować kliknięć innych osób."""
     application = bot.build_application(Settings(telegram_bot_token="123456:TEST-fikcyjny-token"))
     assert application.concurrent_updates > 1
+
+
+# --- wycofanie grafiku i odłączenie konta ---------------------------------------------
+
+
+def test_schedule_withdrawn_sends_week_title_to_each_recipient(settings, ids, published):
+    fake = FakeBot()
+    report = asyncio.run(bot.schedule_withdrawn(fake, settings, published.id, recipients(ids, 0, 1, 2)))
+    assert sorted(m.chat_id for m in fake.messages) == sorted(CHAT.values())
+    for m in fake.messages:
+        assert ui.week_title(WEEK) in m.text
+    assert report.sent == sorted([ids[0], ids[1], ids[2]]) and report.failed == {}
+    assert fake.photos == []
+
+
+def test_schedule_withdrawn_reports_blocked_bot(settings, ids, published):
+    fake = FakeBot(fail={CHAT[1]: [Forbidden("Forbidden: bot was blocked by the user")]})
+    report = asyncio.run(bot.schedule_withdrawn(fake, settings, published.id, recipients(ids, 0, 1)))
+    assert report.failed == {ids[1]: "zablokował(a) bota"}
+    assert report.sent == [ids[0]]
+    assert [m.chat_id for m in fake.messages] == [CHAT[0]]
+
+
+def test_schedule_withdrawn_without_recipients_sends_nothing(settings, ids, published):
+    fake = FakeBot()
+    report = asyncio.run(bot.schedule_withdrawn(fake, settings, published.id, {}))
+    assert fake.messages == [] and report.sent == [] and report.failed == {}
+
+
+def test_notifier_schedule_withdrawn_runs_on_bot_loop(settings, ids, published):
+    fake = FakeBot()
+
+    async def main():
+        notifier = bot.TelegramNotifier(fake, settings, asyncio.get_running_loop())
+        return await asyncio.to_thread(notifier.schedule_withdrawn, published.id, recipients(ids, 0))
+
+    report = asyncio.run(main())
+    assert report.sent == [ids[0]] and [m.chat_id for m in fake.messages] == [CHAT[0]]
+
+
+def test_account_unlinked_message_points_to_start(settings):
+    fake = FakeBot()
+    asyncio.run(bot.account_unlinked(fake, 4242))
+    assert [m.chat_id for m in fake.messages] == [4242]
+    assert "/start" in fake.messages[0].text
+
+
+def test_notifier_account_unlinked_runs_on_bot_loop(settings):
+    fake = FakeBot()
+
+    async def main():
+        notifier = bot.TelegramNotifier(fake, settings, asyncio.get_running_loop())
+        await asyncio.to_thread(notifier.account_unlinked, 4242)
+
+    asyncio.run(main())
+    assert [m.chat_id for m in fake.messages] == [4242]
+
+
+def test_unlinked_account_is_not_recognized_by_grid_buttons(conn, settings, ids, collecting):
+    cycle.unlink_telegram(conn, ids[0])
+    query, _ = click(settings, CHAT[0], ui.submit_data(collecting.id, GRID))
+    text, alert = query.answers[-1]
+    assert alert and "nie jest powiązane" in text
+    assert db.load_preferences(conn, collecting.id) == {}
+
+
+def test_unlinked_account_start_lists_own_name_again(conn, settings, ids):
+    cycle.unlink_telegram(conn, ids[0])
+    chat, _ = command(settings, CHAT[0], bot.cmd_start)
+    buttons = [row[0] for row in chat.markups[0].inline_keyboard]
+    assert ui.ChooseName(ids[0]) in [ui.parse_callback(b.callback_data) for b in buttons]
+
+
+def test_unlinked_account_can_request_link_again(conn, settings, ids):
+    cycle.unlink_telegram(conn, ids[0])
+    query, _ = click(settings, CHAT[0], ui.name_data(ids[0]))
+    pending = db.pending_link_for(conn, CHAT[0])
+    assert pending is not None and pending.employee_id == ids[0]
+    assert query.edits and "Wysłano prośbę" in query.edits[0]
+    db.confirm_link(conn, pending.id)
+    assert db.employee_by_telegram(conn, CHAT[0]).id == ids[0]
+
+
+def test_unlinked_account_schedule_command_asks_to_link(conn, settings, ids, images):
+    publish_week(conn, CUR, make_rotation_schedule(ids))
+    cycle.unlink_telegram(conn, ids[0])
+    chat, _ = command(settings, CHAT[0], bot.cmd_schedule)
+    assert chat.photos == [] and len(chat.sent) == 1 and "/start" in chat.sent[0]
+
+
+# --- powiązanie: komunikaty z cycle.request_link ------------------------------------------
+
+
+def test_choose_name_from_linked_account_shows_alert(conn, settings, ids):
+    query, _ = click(settings, CHAT[0], ui.name_data(ids[4]))
+    text, alert = query.answers[-1]
+    assert alert and text
+    assert db.pending_link_for(conn, CHAT[0]) is None
+
+
+def test_choose_name_of_inactive_employee_shows_alert(conn, settings, ids):
+    db.deactivate_employee(conn, ids[4])
+    query, _ = click(settings, STRANGER, ui.name_data(ids[4]))
+    text, alert = query.answers[-1]
+    assert alert and text
+    assert db.pending_link_for(conn, STRANGER) is None
+
+
+def test_choose_second_name_while_request_pending_shows_alert(conn, settings, ids):
+    click(settings, STRANGER, ui.name_data(ids[4]))
+    query, _ = click(settings, STRANGER, ui.name_data(ids[5]))
+    text, alert = query.answers[-1]
+    assert alert and text
+    assert db.pending_link_for(conn, STRANGER).employee_id == ids[4]
+
+
+# --- tryb uwagi: /start i tekst poza trybem ---------------------------------------------------
+
+
+def test_start_in_note_mode_cancels_note_mode(conn, settings, ids, collecting):
+    _, user_data = _start_note(settings, collecting)
+    assert "note" in user_data
+    command(settings, CHAT[0], bot.cmd_start, "/start", user_data)
+    assert "note" not in user_data
+    chat, _ = command(settings, CHAT[0], bot.on_text, "to nie jest uwaga", user_data)
+    assert db.note_draft(conn, collecting.id, ids[0]) == ""
+    assert len(chat.sent) == 1 and "to nie jest uwaga" not in chat.sent[0]  # bez potwierdzenia zapisu
+    assert chat.markups == [None]  # siatka nie wraca jak po zapisanej uwadze
+
+
+def test_text_outside_note_mode_hints_add_note_button_and_start(settings, ids, collecting):
+    chat, _ = command(settings, CHAT[0], bot.on_text, "dzień dobry")
+    assert len(chat.sent) == 1 and "/start" in chat.sent[0]
+    assert chat.markups == [None]
+
+
+# --- współbieżne aktualizacje jednej osoby (concurrent_updates + _one_at_a_time) ------------
+# Atrapy oddają sterowanie (asyncio.sleep(0)) przy każdym wywołaniu API, a `inline_db` wykonuje
+# dostęp do bazy w pętli (bez wątków) po asyncio.sleep(0). Przeplot jest więc deterministyczny:
+# bez blokady obsługi tej samej osoby oba handlery czytałyby stan, zanim którykolwiek go zapisze.
+
+
+@pytest.fixture
+def inline_db(monkeypatch):
+    async def fake_db(settings, fn, *args):
+        await asyncio.sleep(0)
+        conn = db.connect(settings.database_path)
+        try:
+            return fn(conn, *args)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(bot, "_db", fake_db)
+
+
+class SlowChat(FakeChat):
+    async def send_message(self, text, **kwargs):
+        await asyncio.sleep(0)
+        await super().send_message(text, **kwargs)
+
+
+class SlowQuery(FakeQuery):
+    async def answer(self, text=None, show_alert=False, **kwargs):
+        await asyncio.sleep(0)
+        await super().answer(text, show_alert, **kwargs)
+
+    async def edit_message_reply_markup(self, reply_markup=None, **kwargs):
+        await asyncio.sleep(0)
+        await super().edit_message_reply_markup(reply_markup, **kwargs)
+
+    async def edit_message_text(self, text, reply_markup=None, **kwargs):
+        await asyncio.sleep(0)
+        await super().edit_message_text(text, reply_markup, **kwargs)
+
+
+def _user(user_id: int) -> SimpleNamespace:
+    return SimpleNamespace(id=user_id, username=None)
+
+
+def click_update(chat: FakeChat, user_id: int, data: str) -> tuple[SimpleNamespace, SlowQuery]:
+    query = SlowQuery(data, chat)
+    return SimpleNamespace(callback_query=query, effective_user=_user(user_id), effective_chat=chat), query
+
+
+def text_update(chat: FakeChat, user_id: int, text: str) -> SimpleNamespace:
+    return SimpleNamespace(effective_user=_user(user_id), effective_chat=chat, message=SimpleNamespace(text=text),
+                           callback_query=None)
+
+
+def run_together(settings: Settings, user_data: dict, *calls) -> None:
+    """Wszystkie (handler, update) naraz w jednej pętli, ze wspólnym user_data (jak w PTB)."""
+
+    async def main():
+        context = _context(settings, user_data)
+        await asyncio.gather(*(handler(update, context) for handler, update in calls))
+
+    asyncio.run(main())
+
+
+def _grid_messages(chat: FakeChat) -> list:
+    return [m for m in chat.markups if m is not None and len(m.inline_keyboard) > 8]
+
+
+def _confirmations(chat: FakeChat, *notes: str) -> list[str]:
+    """Potwierdzenie zapisu uwagi = siatka wracająca po uwadze i pokazująca jej treść
+    (dokładne sformułowania komunikatów mogą się zmieniać)."""
+    return [t for t, m in zip(chat.sent, chat.markups)
+            if m is not None and len(m.inline_keyboard) > 8 and any(n in t for n in notes)]
+
+
+def test_concurrent_double_submit_saves_once_without_alert(conn, settings, ids, collecting, inline_db):
+    chat = SlowChat(CHAT[0])
+    other = "2" * len(ALL_SLOTS)
+    u1, q1 = click_update(chat, CHAT[0], ui.submit_data(collecting.id, GRID))
+    u2, q2 = click_update(chat, CHAT[0], ui.submit_data(collecting.id, other))
+
+    run_together(settings, {}, (bot.on_callback, u1), (bot.on_callback, u2))
+
+    prefs = db.load_preferences(conn, collecting.id)
+    assert set(prefs) == {ids[0]}
+    assert prefs[ids[0]].grid == ui.grid_to_availability(GRID)  # pierwsze kliknięcie wygrywa
+    assert not any(alert for _, alert in q1.answers + q2.answers)
+    assert [len(q.edits) for q in (q1, q2)] == [1, 0]  # podsumowanie tylko raz
+    assert not any("już wysłane" in s for s in chat.sent)
+
+
+@pytest.mark.parametrize("order", ["note_first", "submit_first"])
+def test_concurrent_add_note_and_submit_leave_consistent_state(conn, settings, ids, collecting, inline_db, order):
+    chat = SlowChat(CHAT[0])
+    note_upd, _ = click_update(chat, CHAT[0], ui.note_data(collecting.id, "1", GRID))
+    submit_upd, _ = click_update(chat, CHAT[0], ui.submit_data(collecting.id, GRID))
+    calls = [(bot.on_callback, note_upd), (bot.on_callback, submit_upd)]
+    user_data: dict = {}
+
+    run_together(settings, user_data, *(calls if order == "note_first" else calls[::-1]))
+
+    saved = ids[0] in db.load_preferences(conn, collecting.id)
+    waiting_for_note = "note" in user_data
+    assert saved != waiting_for_note, f"saved={saved}, note mode={waiting_for_note}"
+    assert saved  # „Wyślij” nie może zginąć
+
+
+def test_concurrent_two_note_texts_save_only_one(conn, settings, ids, collecting, inline_db):
+    chat = SlowChat(CHAT[0])
+    user_data = {"note": {"week": collecting.id, "brush": "1", "grid": GRID}}
+
+    run_together(settings, user_data,
+                 (bot.on_text, text_update(chat, CHAT[0], "pierwsza")),
+                 (bot.on_text, text_update(chat, CHAT[0], "druga")))
+
+    draft = db.note_draft(conn, collecting.id, ids[0])
+    assert draft in ("pierwsza", "druga")
+    confirmed = _confirmations(chat, "pierwsza", "druga")
+    assert len(confirmed) == 1 and draft in confirmed[0]  # potwierdzona ta, która jest zapisana
+    assert len(_grid_messages(chat)) == 1  # druga wiadomość nie zwraca drugiej siatki
+    other = "druga" if draft == "pierwsza" else "pierwsza"
+    assert not any(other in t for t in chat.sent)  # druga nie jest potwierdzana jako uwaga
+    assert "note" not in user_data
+
+
+@pytest.mark.parametrize("order", ["text_first", "submit_first"])
+def test_concurrent_note_text_and_submit_never_confirm_lost_note(conn, settings, ids, collecting, inline_db, order):
+    """Nie może być „Zapisano uwagę: X”, a w preferencjach stara uwaga. Gdy uwaga nie weszła,
+    bot ma powiedzieć, że preferencje zostały już wysłane."""
+    cycle.save_note_draft(conn, collecting.id, ids[0], "stara uwaga")
+    chat = SlowChat(CHAT[0])
+    user_data = {"note": {"week": collecting.id, "brush": "1", "grid": GRID}}
+    submit_upd, _ = click_update(chat, CHAT[0], ui.submit_data(collecting.id, GRID))
+    calls = [(bot.on_text, text_update(chat, CHAT[0], "nowa uwaga")), (bot.on_callback, submit_upd)]
+
+    run_together(settings, user_data, *(calls if order == "text_first" else calls[::-1]))
+
+    prefs = db.load_preferences(conn, collecting.id)
+    assert ids[0] in prefs
+    confirmed = _confirmations(chat, "nowa uwaga")
+    if confirmed:
+        assert prefs[ids[0]].note == "nowa uwaga"
+    else:
+        assert any("już wysłane" in s for s in chat.sent), chat.sent
+
+
+def test_concurrent_updates_of_different_people_are_not_serialized(conn, settings, ids, collecting, inline_db):
+    """Blokada jest per osoba (user_data): różne osoby wysyłają równolegle i obie się zapisują."""
+    chat0, chat1 = SlowChat(CHAT[0]), SlowChat(CHAT[1])
+    u0, _ = click_update(chat0, CHAT[0], ui.submit_data(collecting.id, GRID))
+    u1, _ = click_update(chat1, CHAT[1], ui.submit_data(collecting.id, GRID))
+
+    async def main():
+        await asyncio.gather(bot.on_callback(u0, _context(settings, {})),
+                             bot.on_callback(u1, _context(settings, {})))
+
+    asyncio.run(main())
+    assert set(db.load_preferences(conn, collecting.id)) == {ids[0], ids[1]}
+
+
+def test_add_note_clears_stale_note_too_late_flag(settings, ids, collecting):
+    """Flaga z wcześniejszego wyścigu nie może sprawić, że nowa uwaga dostanie „tej uwagi nie dodano”."""
+    _, user_data = click(settings, CHAT[0], ui.note_data(collecting.id, "2", GRID),
+                         user_data={"note_too_late": collecting.id})
+    assert "note_too_late" not in user_data
+    assert user_data["note"]["week"] == collecting.id

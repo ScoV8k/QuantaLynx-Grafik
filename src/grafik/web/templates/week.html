@@ -32,6 +32,11 @@
   </div>
 
   <div class="head__actions">
+    {% if 'clear' in actions %}
+      <form method="post" action="/tydzien/{{ week.id }}/wyczysc" data-confirm-title="Wyczyścić grafik?" data-confirm="{% if week.status.value == 'PUBLISHED' %}Grafik zostanie wycofany{% if telegram %}, a pracownicy z Telegramem dostaną informację, że nie obowiązuje{% else %} – poinformuj pracowników, że nie obowiązuje{% endif %}. {% endif %}Przydziały znikną, preferencje zostaną, a tydzień wróci do zbierania – grafik ułożysz od nowa." data-confirm-ok="Wyczyść grafik">
+        <button class="btn btn--ghost" type="submit">Wyczyść grafik</button>
+      </form>
+    {% endif %}
     {% if 'regenerate' in actions %}
       <form method="post" action="/tydzien/{{ week.id }}/uloz-ponownie" data-confirm-title="Ułożyć grafik od nowa?" data-confirm="Ręczne poprawki zostaną nadpisane nowym grafikiem z solvera." data-confirm-ok="Ułóż ponownie">
         <button class="btn" type="submit">Ułóż ponownie</button>

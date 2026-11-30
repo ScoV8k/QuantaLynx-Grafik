@@ -343,9 +343,9 @@ def test_grid_text_escapes_note():
     _no_raw_html(text)
 
 
-def test_grid_text_reminder_flag_adds_reminder_line():
-    assert "Przypomnienie" in ui.grid_text(WEEK, reminder=True)
-    assert "Przypomnienie" not in ui.grid_text(WEEK)
+def test_grid_text_reminder_is_only_the_title():
+    assert ui.grid_text(WEEK, note="x", reminder=True) == "<b>Preferencje na 7–13 grudnia 2026</b>"
+    assert ui.grid_text(WEEK).startswith("<b>Preferencje na 7–13 grudnia 2026</b>\n")
 
 
 def test_summary_text_escapes_note():
@@ -354,11 +354,18 @@ def test_summary_text_escapes_note():
     _no_raw_html(text)
 
 
-def test_summary_text_lists_each_day_with_icons():
+def test_summary_text_lists_only_shifts_other_than_can():
     lines = ui.summary_text(WEEK, GRID).splitlines()
-    assert len(lines) == 1 + 7
+    states = ui.grid_to_availability(GRID)
+    days_with_exceptions = {s.day for s in ALL_SLOTS if states[s] is not Availability.CAN}
+    assert len(lines) == 1 + len(days_with_exceptions)
     assert lines[1].startswith("Pon 7.12:")
-    assert ui.ICONS[Availability.CAN] in lines[1] and ui.ICONS[Availability.PREFER_NOT] in lines[1]
+    assert ui.ICONS[Availability.CAN] not in "".join(lines[1:])
+
+
+def test_summary_text_all_can_is_one_line():
+    lines = ui.summary_text(WEEK, ui.EMPTY_GRID).splitlines()
+    assert lines[1:] == ["Wszystkie zmiany: ✅"]
 
 
 def test_note_prompt_mentions_limit_and_cancel():

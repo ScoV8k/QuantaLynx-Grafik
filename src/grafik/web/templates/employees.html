@@ -44,7 +44,12 @@
             </td>
             <td>
               {% if e.id in usernames %}
-                <span class="dot dot--ok">{{ '@' ~ usernames[e.id] if usernames[e.id] else 'powiązany' }}</span>
+                <span class="row-gap">
+                  <span class="dot dot--ok">{{ '@' ~ usernames[e.id] if usernames[e.id] else 'powiązany' }}</span>
+                  <form method="post" action="/pracownicy/{{ e.id }}/odlacz-telegram" data-confirm-title="Odłączyć Telegram: {{ e.name }}?" data-confirm="Ta osoba przestanie dostawać siatkę i grafik przez bota. Może połączyć się ponownie przez /start (wymaga Twojego potwierdzenia)." data-confirm-ok="Odłącz">
+                    <button class="btn btn--ghost btn--sm" type="submit">Odłącz</button>
+                  </form>
+                </span>
               {% elif e.id in pending_ids %}
                 <span class="dot dot--warn">czeka na potwierdzenie</span>
               {% else %}

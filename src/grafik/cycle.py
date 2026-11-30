@@ -40,6 +40,10 @@ CLOSE_AND_GENERATE = "close_and_generate"
 REGENERATE = "regenerate"
 EDIT = "edit"
 PUBLISH = "publish"
+CLEAR = "clear"
+
+NEXT_WEEK_SCHEDULED = "Kolejny tydzień ma już grafik – najpierw wyczyść tamten"
+ALREADY_SUBMITTED = "Preferencje na ten tydzień zostały już wysłane"
 
 
 class CycleError(Exception):
@@ -60,6 +64,13 @@ class GenerateOutcome:
 @dataclass
 class SubmitOutcome:
     auto_generate: GenerateOutcome | None = None  # wypełnione, gdy odpowiedź była ostatnią brakującą
+    note: str = ""  # zapisana uwaga
+
+
+@dataclass
+class ClearOutcome:
+    was_published: bool
+    recipients: dict[int, int] = field(default_factory=dict)  # komu wysłać informację o wycofaniu
 
 
 @dataclass
@@ -153,8 +164,11 @@ def start_collecting(conn: sqlite3.Connection, week_id: int) -> dict[int, int]:
 
 
 def submit_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preferences,
-                       settings: Settings) -> SubmitOutcome:
-    """Jednorazowe wysłanie preferencji. Gdy odpowiedzą wszyscy aktywni, grafik generuje się sam."""
+                       settings: Settings, use_note_draft: bool = False) -> SubmitOutcome:
+    """Jednorazowe wysłanie preferencji. Gdy odpowiedzą wszyscy aktywni, grafik generuje się sam.
+
+    `use_note_draft` (bot): uwaga ze szkicu, odczytana w tej samej transakcji co zapis.
+    """
     week = _week(conn, week_id)
     if _is_past(week):
         raise CycleError("Ten tydzień już minął")
@@ -165,7 +179,8 @@ def submit_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preference
         raise NoteTooLong(f"Uwaga może mieć najwyżej {NOTE_MAX_CHARS} znaków")
     try:
         # status sprawdzany ponownie w transakcji zapisu: odpowiedź nie trafi do zamkniętego tygodnia
-        db.save_preferences(conn, week_id, prefs, require_status=WeekStatus.COLLECTING)
+        note = db.save_preferences(conn, week_id, prefs, require_status=WeekStatus.COLLECTING,
+                                   use_note_draft=use_note_draft)
     except db.PreferencesAlreadySubmitted as exc:
         raise CycleError("Preferencje na ten tydzień zostały już wysłane") from exc
     except (db.StateChanged, db.ScheduleLocked) as exc:
@@ -175,11 +190,50 @@ def submit_preferences(conn: sqlite3.Connection, week_id: int, prefs: Preference
 
     if not missing_responses(conn, week_id):
         try:
-            return SubmitOutcome(auto_generate=_generate(conn, week, settings, {WeekStatus.COLLECTING}))
+            return SubmitOutcome(auto_generate=_generate(conn, week, settings, {WeekStatus.COLLECTING}), note=note)
         except CycleError as exc:
             # odpowiedź jest zapisana; grafik wygeneruje menadżerka, gdy usunie przeszkodę
-            return SubmitOutcome(auto_generate=GenerateOutcome(generated=False, message=str(exc)))
-    return SubmitOutcome()
+            return SubmitOutcome(auto_generate=GenerateOutcome(generated=False, message=str(exc)), note=note)
+    return SubmitOutcome(note=note)
+
+
+# --- konto Telegram ---------------------------------------------------------------
+
+
+def linkable_employees(conn: sqlite3.Connection) -> list[Employee]:
+    """Aktywni pracownicy bez powiązanego konta (do wyboru w bocie)."""
+    linked = db.telegram_chat_ids(conn)
+    return [e for e in db.list_employees(conn) if e.id not in linked]
+
+
+def request_link(conn: sqlite3.Connection, telegram_user_id: int, chat_id: int, username: str | None,
+                 employee_id: int) -> Employee:
+    """Pracownik wybrał w bocie swoje nazwisko: prośba czeka na potwierdzenie menadżerki."""
+    if (me := db.employee_by_telegram(conn, telegram_user_id)) is not None:
+        raise CycleError(f"To konto jest już powiązane: {me.name}")
+    employee = db.get_employee(conn, employee_id)
+    if employee is None or not db.is_active(conn, employee_id):
+        raise CycleError("Nie ma takiej osoby. Wyślij /start, żeby zobaczyć aktualną listę.")
+    if employee_id in db.telegram_chat_ids(conn):
+        raise CycleError("Ta osoba ma już powiązane konto. Jeśli to pomyłka, zgłoś się do menadżerki.")
+    try:
+        db.create_link_request(conn, telegram_user_id, chat_id, username, employee_id)
+    except ValueError as exc:
+        raise CycleError(str(exc)) from exc
+    return employee
+
+
+def unlink_telegram(conn: sqlite3.Connection, employee_id: int) -> int:
+    """Menadżerka odłącza konto Telegram. Zwraca chat_id, żeby bot mógł o tym poinformować."""
+    if not db.is_active(conn, employee_id):
+        raise CycleError("Nie ma takiego aktywnego pracownika")
+    chat = db.unlink_telegram(conn, employee_id)
+    if chat is None:
+        raise CycleError("Ten pracownik nie ma powiązanego konta Telegram")
+    return chat
+
+
+# --- preferencje w bocie ------------------------------------------------------------
 
 
 def open_week_for(conn: sqlite3.Connection, employee_id: int, today: date | None = None) -> db.Week | None:
@@ -203,7 +257,7 @@ def submission_blocker(conn: sqlite3.Connection, week_id: int, employee_id: int,
     if not db.is_active(conn, employee_id):
         return "Nieznany lub nieaktywny pracownik"
     if employee_id in db.load_preferences(conn, week_id):
-        return "Preferencje na ten tydzień zostały już wysłane"
+        return ALREADY_SUBMITTED
     return None
 
 
@@ -287,16 +341,16 @@ def _generate(conn: sqlite3.Connection, week: db.Week, settings: Settings,
               expected: set[WeekStatus]) -> GenerateOutcome:
     if _is_past(week):
         raise CycleError("Ten tydzień już minął")
-    prev = db.get_week(conn, week.week_start - timedelta(days=7))
-    # Trwający, nieopublikowany poprzedni tydzień blokuje (11 h na przełomie tygodni).
-    # Miniony nieopublikowany jest zamknięty na stałe i liczy się jak pusty: nie blokuje.
-    if prev is not None and prev.status is not WeekStatus.PUBLISHED and not _is_past(prev):
-        raise CycleError(
-            f"Najpierw opublikuj grafik na tydzień od {prev.week_start.isoformat()} "
-            "(potrzebny do zasady 11 h odpoczynku na przełomie tygodni)"
-        )
-
     for _ in range(MAX_GENERATE_ATTEMPTS):
+        # sprawdzane przy każdej próbie: poprzedni tydzień mógł zostać wyczyszczony w trakcie liczenia
+        prev = db.get_week(conn, week.week_start - timedelta(days=7))
+        # Trwający, nieopublikowany poprzedni tydzień blokuje (11 h na przełomie tygodni).
+        # Miniony nieopublikowany jest zamknięty na stałe i liczy się jak pusty: nie blokuje.
+        if prev is not None and prev.status is not WeekStatus.PUBLISHED and not _is_past(prev):
+            raise CycleError(
+                f"Najpierw opublikuj grafik na tydzień od {prev.week_start.isoformat()} "
+                "(potrzebny do zasady 11 h odpoczynku na przełomie tygodni)"
+            )
         snapshot = db.input_snapshot(conn, week.id)
         employees = db.list_employees(conn)
         preferences = db.load_preferences(conn, week.id)
@@ -337,6 +391,8 @@ def edit_slot(conn: sqlite3.Connection, week_id: int, slot: Slot, employee_ids: 
         db.set_slot(conn, week_id, slot, employee_ids, reason=reason)
     except db.ScheduleLocked as exc:
         raise CycleError(str(exc)) from exc
+    except db.StateChanged as exc:
+        raise CycleError("Grafik został w międzyczasie wyczyszczony – odśwież stronę") from exc
     except ValueError as exc:
         raise CycleError(str(exc)) from exc
     violations = _violations(conn, _week(conn, week_id))
@@ -369,8 +425,10 @@ def publish(conn: sqlite3.Connection, week_id: int, acknowledge_violations: bool
     week = _week(conn, week_id)
     if _is_past(week):
         raise CycleError("Ten tydzień już minął")
-    is_correction = week.status is WeekStatus.PUBLISHED
-    if is_correction and not week.needs_resend:
+    is_resend = week.status is WeekStatus.PUBLISHED
+    # poprawka: ponowne rozesłanie albo pierwsza publikacja po wycofaniu (pracownicy znali wcześniejszą wersję)
+    is_correction = is_resend or week.published_version > 0
+    if is_resend and not week.needs_resend:
         raise CycleError("Grafik jest już rozesłany i nie ma nowych zmian")
     _require(week, {WeekStatus.GENERATED, WeekStatus.PUBLISHED}, "Najpierw wygeneruj grafik")
 
@@ -403,6 +461,29 @@ def image_version(week: db.Week) -> dict:
     return {"version": nxt, "corrected": nxt > 1}
 
 
+def clear_schedule(conn: sqlite3.Connection, week_id: int) -> ClearOutcome:
+    """Usuwa grafik tygodnia, który jeszcze się nie zaczął. Preferencje zostają, tydzień wraca
+    do zbierania. Rozesłany grafik jest wycofywany: zwracamy, komu wysłać o tym informację."""
+    week = _week(conn, week_id)
+    if not _not_started(week):
+        raise CycleError("Ten tydzień już się zaczął – grafik można tylko poprawiać")
+    _require(week, {WeekStatus.GENERATED, WeekStatus.PUBLISHED}, "Ten tydzień nie ma grafiku do wyczyszczenia")
+    try:
+        # blokadę „kolejny tydzień ma już grafik” sprawdza baza w transakcji czyszczenia
+        previous = db.clear_schedule(conn, week_id, expected_revision=week.schedule_revision)
+    except db.NextWeekScheduled as exc:
+        raise CycleError(NEXT_WEEK_SCHEDULED) from exc
+    except (db.StateChanged, db.ScheduleLocked) as exc:
+        raise CycleError("Grafik zmienił się w międzyczasie: sprawdź go i spróbuj ponownie") from exc
+    was_published = previous is WeekStatus.PUBLISHED
+    return ClearOutcome(was_published=was_published,
+                        recipients=db.telegram_chat_ids(conn) if was_published else {})
+
+
+def _not_started(week: db.Week, today: date | None = None) -> bool:
+    return week.week_start > (today or db._today())
+
+
 # --- podgląd ---------------------------------------------------------------------
 
 
@@ -426,10 +507,14 @@ def available_actions(week: db.Week, today: date | None = None) -> set[str]:
         case WeekStatus.COLLECTING:
             return {SUBMIT_PREFERENCES, CLOSE_AND_GENERATE}
         case WeekStatus.GENERATED:
-            return {REGENERATE, EDIT, PUBLISH}
+            actions = {REGENERATE, EDIT, PUBLISH}
         case WeekStatus.PUBLISHED:
-            return {EDIT, PUBLISH} if week.needs_resend else {EDIT}
-    return set()
+            actions = {EDIT, PUBLISH} if week.needs_resend else {EDIT}
+        case _:
+            return set()
+    if _not_started(week, today):
+        actions.add(CLEAR)
+    return actions
 
 
 def week_overview(conn: sqlite3.Connection, week_id: int) -> WeekOverview:
@@ -448,5 +533,14 @@ def week_overview(conn: sqlite3.Connection, week_id: int) -> WeekOverview:
         violations=_violations(conn, week),
         hours={e.id: schedule.hours_of(e.id) if schedule else 0 for e in employees},
         weekend_shifts={e.id: schedule.weekend_shifts_of(e.id) if schedule else 0 for e in employees},
-        actions=available_actions(week),
+        actions=_actions_with_neighbours(conn, week),
     )
+
+
+def _actions_with_neighbours(conn: sqlite3.Connection, week: db.Week) -> set[str]:
+    """available_actions + to, czego nie widać z samego tygodnia: CLEAR znika, gdy kolejny tydzień
+    ma już grafik (clear_schedule i tak by to odrzuciło)."""
+    actions = available_actions(week)
+    if db.next_week_scheduled(conn, week.week_start):
+        actions.discard(CLEAR)
+    return actions

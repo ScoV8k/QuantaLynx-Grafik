@@ -159,11 +159,29 @@ def publish_week(conn, week_start, schedule: Schedule):
     from grafik import db
     from grafik.domain import WeekStatus
 
+    week = generate_week(conn, week_start, schedule)
+    db.set_week_status(conn, week.id, WeekStatus.PUBLISHED)
+    return db.get_week_by_id(conn, week.id)
+
+
+def generate_week(conn, week_start, schedule: Schedule):
+    """Tworzy tydzień (albo bierze istniejący), zapisuje grafik (source='solver') i ustawia GENERATED."""
+    from grafik import db
+    from grafik.domain import WeekStatus
+
     week = db.get_or_create_week(conn, week_start)
     db.save_schedule(conn, week.id, schedule, today=week_start)  # zapis "w tamtym czasie", także dla minionych tygodni
     db.set_week_status(conn, week.id, WeekStatus.GENERATED, solver_status="OPTIMAL")
-    db.set_week_status(conn, week.id, WeekStatus.PUBLISHED)
     return db.get_week_by_id(conn, week.id)
+
+
+def week_row(conn, week_id: int) -> dict:
+    """Surowy wiersz tabeli weeks (także kolumny, których nie ma w db.Week, np. withdrawals)."""
+    return dict(conn.execute("SELECT * FROM weeks WHERE id = ?", (week_id,)).fetchone())
+
+
+def table_count(conn, table: str, week_id: int) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE week_id = ?", (week_id,)).fetchone()[0]
 
 
 @pytest.fixture

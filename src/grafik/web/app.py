@@ -372,16 +372,16 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             return _back(_week_url(week), ok=f"{what} oznaczony jako rozesłany (bez wysyłki przez Telegram) · "
                                             f"wersja {out.version}", htmx=htmx)
         return _send_schedule(notifier, conn, week, out.recipients, out.version,
-                              f"{what} opublikowany (wersja {out.version})",
+                              f"{what} opublikowany (wersja {out.version}), ale wysyłka nie powiodła się",
                               f"{what} rozesłany", f" · wersja {out.version}", htmx)
 
     def _send_schedule(notifier, conn: sqlite3.Connection, week: db.Week, recipients: dict[int, int],
-                       version: int, failed_what: str, done_what: str, suffix: str = "",
+                       version: int, failed_msg: str, done_what: str, suffix: str = "",
                        htmx: bool = False) -> Response:
         try:
             report = notifier.send_schedule(week.id, recipients, version)
         except Exception as exc:  # noqa: BLE001 - publikacja już zapisana; wysyłkę można powtórzyć
-            return _back(_week_url(week), err=f"{failed_what}, ale wysyłka nie powiodła się: {exc}", htmx=htmx)
+            return _back(_week_url(week), err=f"{failed_msg}: {exc}", htmx=htmx)
         msg = f"{done_what} do {len(report.sent)} z {len(recipients)} os. przez Telegram{suffix}"
         unlinked = [e.name for e in db.list_employees(conn) if e.id not in recipients]
         if unlinked:
@@ -405,7 +405,36 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         if not recipients:
             return _back(_week_url(week), err="Nikt nie ma powiązanego konta Telegram")
         return _send_schedule(notifier, conn, week, recipients, week.published_version,
-                              "Grafik", "Grafik wysłany ponownie", f" · wersja {week.published_version}")
+                              "Ponowne wysłanie grafiku nie powiodło się", "Grafik wysłany ponownie", f" · wersja {week.published_version}")
+
+    @app.post("/tydzien/{week_id}/wyczysc")
+    def clear(request: Request, week_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        week = _week_or_404(conn, week_id)
+        if week is None:
+            return _back("/tydzien", err="Nie ma takiego tygodnia")
+        try:
+            out = cycle.clear_schedule(conn, week_id)
+        except cycle.CycleError as exc:
+            return _back(_week_url(week), err=str(exc))
+        msg = "Grafik wyczyszczony – preferencje zostały, tydzień wrócił do zbierania"
+        notifier = _notifier(request)
+        if not out.was_published:
+            return _back(_week_url(week), ok=msg)
+        if notifier is None:
+            return _back(_week_url(week), ok=f"{msg}. Grafik był rozesłany – poinformuj pracowników, że nie obowiązuje")
+        if not out.recipients:
+            return _back(_week_url(week), ok=f"{msg}. Nikt nie ma Telegrama – poinformuj pracowników osobiście")
+        try:
+            report = notifier.schedule_withdrawn(week_id, out.recipients)
+        except Exception as exc:  # noqa: BLE001 - grafik już wyczyszczony
+            return _back(_week_url(week), err=f"{msg}, ale informacja o wycofaniu nie została wysłana: {exc}")
+        info = f"{msg}. Informację o wycofaniu dostało {len(report.sent)} z {len(out.recipients)} os."
+        unlinked = [e.name for e in db.list_employees(conn) if e.id not in out.recipients]
+        if unlinked:
+            info += f" · bez Telegrama (poinformuj osobiście): {', '.join(unlinked)}"
+        if report.failed:
+            return _back(_week_url(week), err=f"{info}; {_delivery(report, _names(conn))}")
+        return _back(_week_url(week), ok=info)
 
     # ---- symulator ----
 
@@ -480,6 +509,20 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             return _back("/pracownicy", err="Limit godzin musi mieścić się w 0–168")
         db.update_employee(conn, employee_id, weekly_hours_limit=limit)
         return _back("/pracownicy", ok="Zapisano limit")
+
+    @app.post("/pracownicy/{employee_id}/odlacz-telegram")
+    def employee_unlink(request: Request, employee_id: int, conn: sqlite3.Connection = Conn) -> Response:
+        try:
+            chat = cycle.unlink_telegram(conn, employee_id)
+        except cycle.CycleError as exc:
+            return _back("/pracownicy", err=str(exc))
+        notifier = _notifier(request)
+        if notifier is not None:
+            try:
+                notifier.account_unlinked(chat)
+            except Exception:  # noqa: BLE001 - konto i tak odłączone; informacja jest tylko uprzejmością
+                return _back("/pracownicy", ok="Telegram odłączony (bot nie wysłał tej osobie informacji)")
+        return _back("/pracownicy", ok="Telegram odłączony")
 
     @app.post("/pracownicy/{employee_id}/dezaktywuj")
     def employee_deactivate(employee_id: int, conn: sqlite3.Connection = Conn) -> Response:

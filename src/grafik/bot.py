@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
@@ -183,11 +184,25 @@ async def account_linked(bot: Any, settings: Settings, employee_id: int) -> Repo
     chat, employee, week = await _db(settings, load)
     if chat is None or employee is None:
         return None
-    await bot.send_message(chat, f"Konto powiązane: <b>{ui.escape(employee.name)}</b>. "
-                                 "Tutaj dostaniesz siatkę preferencji i gotowy grafik.", parse_mode=ParseMode.HTML)
+    await bot.send_message(chat, f"Połączono: <b>{ui.escape(employee.name)}</b>", parse_mode=ParseMode.HTML)
     if week is None:
         return None
     return await send_grids(bot, settings, week.id, {employee_id: chat})
+
+
+async def account_unlinked(bot: Any, chat_id: int) -> None:
+    await bot.send_message(chat_id, "Konto odłączone od grafiku. /start – połącz ponownie.")
+
+
+async def schedule_withdrawn(bot: Any, settings: Settings, week_id: int, recipients: dict[int, int]) -> Report:
+    """Informacja, że rozesłany grafik został wycofany (wyczyszczony przed początkiem tygodnia)."""
+    week = await _db(settings, db.get_week_by_id, week_id)
+    text = f"⚠️ {ui.week_title(week.week_start)} – wycofany. Nowy przyjdzie tutaj."
+
+    def make(eid: int, chat: int) -> Callable[[], Awaitable[Any]]:
+        return lambda: bot.send_message(chat, text)
+
+    return await _send_to_all(recipients, make)
 
 
 class TelegramNotifier:
@@ -220,6 +235,30 @@ class TelegramNotifier:
     def account_linked(self, employee_id: int) -> Report | None:
         return self._run(account_linked(self.bot, self.settings, employee_id))
 
+    def account_unlinked(self, chat_id: int) -> None:
+        self._run(account_unlinked(self.bot, chat_id))
+
+    def schedule_withdrawn(self, week_id: int, recipients: dict[int, int]) -> Report:
+        return self._run(schedule_withdrawn(self.bot, self.settings, week_id, recipients))
+
+
+def _one_at_a_time(handler: Callable[[Update, Any], Awaitable[None]]) -> Callable[[Update, Any], Awaitable[None]]:
+    """Aktualizacje jednej osoby po kolei (blokada w jej user_data), różnych osób – równolegle.
+
+    Bez tego przy concurrent_updates np. „Dodaj uwagę” i „Wyślij” albo dwie szybkie wiadomości
+    mogłyby się przeplatać i dawać mylące komunikaty.
+    """
+
+    @functools.wraps(handler)
+    async def wrapper(update: Update, context: Any) -> None:
+        if context.user_data is None:  # tylko aktualizacje bez użytkownika (nie w czacie prywatnym)
+            return
+        lock = context.user_data.setdefault("_lock", asyncio.Lock())
+        async with lock:
+            await handler(update, context)
+
+    return wrapper
+
 
 # --- komendy -------------------------------------------------------------------------
 
@@ -240,37 +279,35 @@ def _start_state(conn: sqlite3.Connection, user_id: int) -> dict:
     pending = db.pending_link_for(conn, user_id)
     if pending is not None:
         return {"pending": db.get_employee(conn, pending.employee_id)}
-    linked = db.telegram_chat_ids(conn)
-    return {"free": [e for e in db.list_employees(conn) if e.id not in linked]}
+    return {"free": cycle.linkable_employees(conn)}
 
 
+@_one_at_a_time
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("note", None)  # /start przerywa czekanie na uwagę
+    context.user_data.pop("note_too_late", None)
     state = await _db(_settings(context), _start_state, update.effective_user.id)
     chat = update.effective_chat
     if employee := state.get("employee"):
         if state["week"] is not None:
-            await chat.send_message(f"Cześć, {employee.name}! Zaznacz, kiedy możesz pracować.")
             await _send_grid(chat, state["week"], state["note"])
         else:
-            await chat.send_message(f"Cześć, {employee.name}! Teraz nie zbieramy preferencji. Grafik przyjdzie "
-                                    "tutaj, gdy menadżerka go roześle. /grafik – bieżący tydzień, "
-                                    "/nastepny – kolejny.")
+            await chat.send_message(f"{employee.name}: teraz nie zbieramy preferencji. "
+                                    "/grafik – ten tydzień, /nastepny – kolejny.")
     elif "pending" in state:
         name = state["pending"].name if state["pending"] else "?"
-        await chat.send_message(f"Prośba o powiązanie jako {name} czeka na potwierdzenie menadżerki.")
+        await chat.send_message(f"Czeka na potwierdzenie menadżerki: {name}.")
     elif not state["free"]:
-        await chat.send_message("Nie ma wolnych nazwisk do wyboru. Poproś menadżerkę o dodanie Cię w panelu.")
+        await chat.send_message("Brak wolnych nazwisk – poproś menadżerkę o dodanie.")
     else:
-        await chat.send_message("Cześć! Wybierz swoje imię i nazwisko. Menadżerka potwierdzi powiązanie w panelu.",
-                                reply_markup=ui.names_keyboard(state["free"]))
+        await chat.send_message("Wybierz swoje nazwisko:", reply_markup=ui.names_keyboard(state["free"]))
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_chat.send_message(
-        "Ten bot zbiera preferencje do grafiku zmian i rozsyła gotowy grafik.\n"
-        "/start – powiązanie konta albo siatka preferencji, jeśli zbieranie trwa\n"
-        "/grafik – grafik na bieżący tydzień\n"
-        "/nastepny – grafik na kolejny tydzień, jeśli jest już gotowy")
+        "/start – połączenie konta / siatka preferencji\n"
+        "/grafik – grafik na ten tydzień\n"
+        "/nastepny – grafik na kolejny tydzień")
 
 
 def _schedule_for(conn: sqlite3.Connection, user_id: int, week_start: date) -> dict:
@@ -295,11 +332,10 @@ async def _show_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE, wee
         await chat.send_message("Najpierw powiąż konto: /start")
         return
     if state["reason"] == cycle.BEING_CORRECTED:
-        await chat.send_message("Grafik jest właśnie poprawiany. Nowa wersja przyjdzie tutaj, "
-                                "gdy menadżerka ją roześle.")
+        await chat.send_message("Grafik jest poprawiany – nowa wersja przyjdzie tutaj.")
         return
     if state["reason"] is not None:
-        hint = " Zbieramy jeszcze preferencje – wyślij swoje: /start" if state.get("asks_preferences") else ""
+        hint = " Wyślij preferencje: /start" if state.get("asks_preferences") else ""
         await chat.send_message(missing + hint)
         return
     week, version = state["week"], cycle.image_version(state["week"])
@@ -314,7 +350,7 @@ def _monday(today: date) -> date:
 
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _show_schedule(update, context, _monday(db._today()),
-                         "Na ten tydzień nie ma jeszcze rozesłanego grafiku.")
+                         "Brak grafiku na ten tydzień.")
 
 
 async def cmd_next_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -343,20 +379,24 @@ async def _return_grid(update: Update, context: ContextTypes.DEFAULT_TYPE, pendi
     await _send_grid(update.effective_chat, week, note, pending["brush"], pending["grid"])
 
 
+@_one_at_a_time
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     pending = context.user_data.pop("note", None)
     if pending is None:
         await update.effective_chat.send_message("Nie ma nic do anulowania.")
         return
-    await update.effective_chat.send_message("Uwaga bez zmian.")
     await _return_grid(update, context, pending)
 
 
+@_one_at_a_time
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     pending = context.user_data.get("note")
     chat = update.effective_chat
     if pending is None:
-        await chat.send_message("Nie rozumiem tej wiadomości. /start – siatka preferencji, /grafik – grafik.")
+        if context.user_data.pop("note_too_late", False):
+            await chat.send_message(f"{cycle.ALREADY_SUBMITTED} – tej uwagi nie dodano.")
+        else:
+            await chat.send_message("Nie rozumiem. Uwagę dodasz przyciskiem w siatce (/start).")
         return
 
     def save(conn: sqlite3.Connection) -> tuple:
@@ -370,16 +410,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except cycle.CycleError as exc:
             return None, str(exc), False
 
-    note, error, can_retry = await _db(_settings(context), save)
+    _, error, can_retry = await _db(_settings(context), save)
     if can_retry:  # za długa: dajemy szansę poprawić
-        await chat.send_message(f"{error}. Napisz krótszą albo /anuluj.")
+        await chat.send_message(f"{error}. Napisz krótszą lub /anuluj.")
         return
     context.user_data.pop("note", None)
     if error:
         await chat.send_message(error)
         return
-    await chat.send_message(f"Zapisano uwagę: „{note}”." if note else "Uwaga jest pusta – usunięto ją.")
-    await _return_grid(update, context, pending)
+    await _return_grid(update, context, pending)  # siatka wraca z treścią uwagi – to jest potwierdzenie
 
 
 # --- przyciski ---------------------------------------------------------------------
@@ -402,6 +441,7 @@ async def _set_keyboard(query: CallbackQuery, week: db.Week, grid: str, brush: s
             reply_markup=ui.grid_keyboard(week.id, week.week_start, grid, brush, has_note=bool(note)))
 
 
+@_one_at_a_time
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if query.message is None or query.message.chat.type != "private":
@@ -423,6 +463,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     # przyciski siatki: osoba zawsze z konta Telegram, nigdy z danych przycisku
     employee, week, note, error = await _db(settings, _grid_context, user.id, action.week_id)
+    if error == cycle.ALREADY_SUBMITTED and isinstance(action, ui.Submit):
+        # powtórne „Wyślij” (ta sama albo inna, starsza siatka): krótki toast zamiast alertu
+        await _answer(query, "Już wysłane")
+        await _drop_keyboard(query)
+        return
     if error:
         await _answer(query, error, alert=True)
         await _drop_keyboard(query)
@@ -440,11 +485,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         case ui.AddNote(week_id, brush, grid):
             # siatka znika na czas pisania uwagi i wraca w nowej wiadomości z tym samym zaznaczeniem
             context.user_data["note"] = {"week": week_id, "brush": brush, "grid": grid}
+            context.user_data.pop("note_too_late", None)
             await _answer(query)
             with suppress(TelegramError):
                 await query.edit_message_text(ui.note_prompt(), reply_markup=None)
         case ui.Submit(_, grid):
-            await _submit(update, context, employee.id, week, grid, note)
+            await _submit(update, context, employee.id, week, grid)
 
 
 def _grid_context(conn: sqlite3.Connection, user_id: int, week_id: int) -> tuple:
@@ -457,18 +503,21 @@ def _grid_context(conn: sqlite3.Connection, user_id: int, week_id: int) -> tuple
 
 
 async def _submit(update: Update, context: ContextTypes.DEFAULT_TYPE, employee_id: int, week: db.Week,
-                  grid: str, note: str) -> None:
+                  grid: str) -> None:
     query, settings = update.callback_query, _settings(context)
     await _answer(query, "Wysyłam…")
     try:
-        await _db(settings, cycle.submit_preferences, week.id, ui.to_preferences(employee_id, grid, note), settings)
+        # uwaga ze szkicu odczytana w transakcji zapisu (nie ta sprzed chwili, gdyby ktoś ją właśnie zmienił)
+        out = await _db(settings, cycle.submit_preferences, week.id, ui.to_preferences(employee_id, grid),
+                        settings, True)
     except cycle.CycleError as exc:
         await query.message.chat.send_message(str(exc))
         await _drop_keyboard(query)
         return
-    context.user_data.pop("note", None)
+    if context.user_data.pop("note", None) is not None:
+        context.user_data["note_too_late"] = week.id  # uwaga w toku nie trafi już do preferencji
     with suppress(TelegramError):
-        await query.edit_message_text(ui.summary_text(week.week_start, grid, note), parse_mode=ParseMode.HTML,
+        await query.edit_message_text(ui.summary_text(week.week_start, grid, out.note), parse_mode=ParseMode.HTML,
                                       reply_markup=None)
 
 
@@ -476,16 +525,9 @@ async def _choose_name(update: Update, settings: Settings, employee_id: int) -> 
     query, user = update.callback_query, update.effective_user
 
     def link(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
-        if (me := db.employee_by_telegram(conn, user.id)) is not None:
-            return None, f"To konto jest już powiązane: {me.name}"
-        employee = db.get_employee(conn, employee_id)
-        if employee is None or not db.is_active(conn, employee_id):
-            return None, "Nie ma takiej osoby. Wyślij /start, żeby zobaczyć aktualną listę."
-        if employee_id in db.telegram_chat_ids(conn):
-            return None, "Ta osoba ma już powiązane konto. Jeśli to pomyłka, zgłoś się do menadżerki."
         try:
-            db.create_link_request(conn, user.id, update.effective_chat.id, user.username, employee_id)
-        except ValueError as exc:
+            employee = cycle.request_link(conn, user.id, update.effective_chat.id, user.username, employee_id)
+        except cycle.CycleError as exc:
             return None, str(exc)
         return employee.name, None
 
@@ -496,8 +538,8 @@ async def _choose_name(update: Update, settings: Settings, employee_id: int) -> 
     await _answer(query)
     with suppress(TelegramError):
         await query.edit_message_text(
-            f"Wysłano prośbę o powiązanie jako <b>{ui.escape(name)}</b>. "
-            "Gdy menadżerka potwierdzi ją w panelu, dostaniesz tu wiadomość.", parse_mode=ParseMode.HTML)
+            f"Wysłano prośbę: <b>{ui.escape(name)}</b>. Czeka na potwierdzenie menadżerki.",
+            parse_mode=ParseMode.HTML)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

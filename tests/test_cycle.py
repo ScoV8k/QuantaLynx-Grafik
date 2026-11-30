@@ -21,6 +21,8 @@ from conftest import (
     make_rotation_schedule,
     make_schedule,
     publish_week,
+    table_count,
+    week_row,
 )
 from grafik import cycle, db
 from grafik.config import Settings
@@ -451,7 +453,7 @@ def test_week_overview_after_generation(conn, week, ids):
     assert ov.weekend_shifts == {eid: schedule.weekend_shifts_of(eid) for eid in ids}
     assert sum(ov.weekend_shifts.values()) == 4 * STAFF_PER_SHIFT
     assert ov.hard_violations == []
-    assert ov.actions == {cycle.REGENERATE, cycle.EDIT, cycle.PUBLISH}
+    assert ov.actions == {cycle.REGENERATE, cycle.EDIT, cycle.PUBLISH, cycle.CLEAR}  # tydzień jeszcze się nie zaczął
 
 
 # --- 12. end-to-end przez dwa tygodnie -----------------------------------------
@@ -1087,3 +1089,492 @@ def test_resend_recipients_unknown_week(conn, week):
 def test_resend_recipients_without_linked_is_empty(conn, week, ids):
     to_published(conn, week.id)
     assert cycle.resend_recipients(conn, week.id) == {}
+
+
+# =============================================================================
+# D. Czyszczenie grafiku (cycle.clear_schedule) i wycofanie rozesłanego grafiku
+# =============================================================================
+
+
+def _generated_next(conn, week_id: int) -> db.Week:
+    """Kolejny tydzień (NEXT) z grafikiem GENERATED; WEEK musi być rozesłany."""
+    nxt = cycle.plan_next_week(conn, week_id)
+    to_generated(conn, nxt.id)
+    return db.get_week_by_id(conn, nxt.id)
+
+
+def test_clear_generated_returns_not_published_without_recipients(conn, week, ids):
+    link_telegram(conn, ids[0], 1001)
+    to_generated(conn, week.id)
+    out = cycle.clear_schedule(conn, week.id)
+    assert out == cycle.ClearOutcome(was_published=False, recipients={})
+    assert status_of(conn, week.id) is WeekStatus.COLLECTING
+    assert not db.has_schedule(conn, week.id)
+
+
+def test_clear_published_returns_linked_active_recipients(conn, week, ids):
+    link_telegram(conn, ids[0], 1001)
+    link_telegram(conn, ids[1], 1002)
+    link_telegram(conn, ids[2], 1003)
+    to_published(conn, week.id)
+    db.deactivate_employee(conn, ids[2])
+    out = cycle.clear_schedule(conn, week.id)
+    assert out.was_published is True
+    assert out.recipients == {ids[0]: 1001, ids[1]: 1002}
+    assert status_of(conn, week.id) is WeekStatus.COLLECTING
+    assert week_row(conn, week.id)["withdrawals"] == 1
+
+
+def test_clear_published_without_linked_has_empty_recipients(conn, week):
+    to_published(conn, week.id)
+    out = cycle.clear_schedule(conn, week.id)
+    assert out.was_published is True and out.recipients == {}
+
+
+def test_clear_week_awaiting_resend(conn, week):
+    to_needs_resend(conn, week.id)
+    out = cycle.clear_schedule(conn, week.id)
+    after = db.get_week_by_id(conn, week.id)
+    assert out.was_published
+    assert after.status is WeekStatus.COLLECTING and not after.needs_resend
+    assert week_row(conn, week.id)["withdrawals"] == 1
+
+
+@pytest.mark.parametrize("state", ["DRAFT", "COLLECTING"])
+def test_clear_without_schedule_raises(conn, week, state):
+    STATE_BUILDERS[state](conn, week.id)
+    with pytest.raises(CycleError):
+        cycle.clear_schedule(conn, week.id)
+    assert status_of(conn, week.id) is WeekStatus[state]
+
+
+def test_clear_current_week_raises_and_keeps_publication(conn, week, ids):
+    current = db.get_week(conn, PREV)  # zaczął się dziś (TODAY = poniedziałek)
+    with pytest.raises(CycleError, match="zaczął"):
+        cycle.clear_schedule(conn, current.id)
+    assert status_of(conn, current.id) is WeekStatus.PUBLISHED
+    assert db.has_schedule(conn, current.id)
+
+
+def test_clear_unknown_week_raises(conn, week):
+    with pytest.raises(CycleError):
+        cycle.clear_schedule(conn, 999)
+
+
+def test_clear_keeps_preferences(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, cannot_everywhere(ids[0]), SETTINGS)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[1], [(MON_M, Availability.PREFER_NOT)]), SETTINGS)
+    cycle.close_and_generate(conn, week.id, SETTINGS)
+    before = db.load_preferences(conn, week.id)
+    cycle.clear_schedule(conn, week.id)
+    assert db.load_preferences(conn, week.id) == before
+
+
+def test_regenerated_after_clear_respects_kept_cannot(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, cannot_everywhere(ids[0]), SETTINGS)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[1], [(MON_M, Availability.CANNOT)]), SETTINGS)
+    cycle.close_and_generate(conn, week.id, SETTINGS)
+    cycle.publish(conn, week.id, acknowledge_violations=True)
+    cycle.clear_schedule(conn, week.id)
+
+    out = cycle.close_and_generate(conn, week.id, SETTINGS)
+
+    assert out.generated, out.message
+    schedule = db.load_schedule(conn, week.id)
+    assert schedule.hours_of(ids[0]) == 0
+    assert ids[1] not in schedule.employees_on(MON_M)
+    assert blocking_violations(week_violations(conn, week.id)) == []
+
+
+def test_republish_after_withdrawal_is_version_2_marked_corrected(conn, week):
+    to_published(conn, week.id)
+    cycle.clear_schedule(conn, week.id)
+    assert cycle.close_and_generate(conn, week.id, SETTINGS).generated
+    generated = db.get_week_by_id(conn, week.id)
+    assert cycle.image_version(generated) == {"version": 2, "corrected": True}
+    assert blocking_violations(week_violations(conn, week.id)) == []
+
+    out = cycle.publish(conn, week.id)
+
+    assert out.published and out.version == 2
+    after = db.get_week_by_id(conn, week.id)
+    assert after.status is WeekStatus.PUBLISHED and after.published_version == 2
+    assert cycle.image_version(after) == {"version": 2, "corrected": True}
+
+
+def test_generated_clear_keeps_version_numbering(conn, week):
+    """Czyszczenie nierozesłanego grafiku nie zmienia numeracji: pierwsza publikacja to nadal wersja 1."""
+    to_generated(conn, week.id)
+    cycle.clear_schedule(conn, week.id)
+    cycle.close_and_generate(conn, week.id, SETTINGS)
+    out = cycle.publish(conn, week.id, acknowledge_violations=True)
+    assert out.version == 1
+    assert cycle.image_version(db.get_week_by_id(conn, week.id)) == {"version": 1, "corrected": False}
+
+
+def test_submit_preferences_after_clear_by_employee_without_answer(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS)
+    cycle.close_and_generate(conn, week.id, SETTINGS)
+    cycle.clear_schedule(conn, week.id)
+
+    out = cycle.submit_preferences(conn, week.id, make_preferences(ids[1], [(MON_E, Availability.CANNOT)]), SETTINGS)
+
+    assert out.auto_generate is None  # inni wciąż nie odpowiedzieli
+    assert set(db.load_preferences(conn, week.id)) == {ids[0], ids[1]}
+    with pytest.raises(CycleError):
+        cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS)
+
+
+def test_last_answer_after_clear_generates_again(conn, week, ids):
+    to_collecting(conn, week.id)
+    for eid in ids[:-1]:
+        cycle.submit_preferences(conn, week.id, make_preferences(eid), SETTINGS)
+    cycle.close_and_generate(conn, week.id, SETTINGS)
+    cycle.clear_schedule(conn, week.id)
+
+    out = cycle.submit_preferences(conn, week.id, make_preferences(ids[-1], [(MON_M, Availability.CANNOT)]), SETTINGS)
+
+    assert out.auto_generate is not None and out.auto_generate.generated
+    assert status_of(conn, week.id) is WeekStatus.GENERATED
+    assert ids[-1] not in db.load_schedule(conn, week.id).employees_on(MON_M)
+    assert blocking_violations(week_violations(conn, week.id)) == []
+
+
+def test_withdrawn_week_does_not_count_in_next_week_history(conn, week, ids):
+    to_published(conn, week.id)
+    before = db.build_history(conn, NEXT)
+    assert before.prev_sunday_evening == frozenset(db.load_schedule(conn, week.id).employees_on(SUN_E))
+    assert before.prev_sunday_evening
+
+    cycle.clear_schedule(conn, week.id)
+    after = db.build_history(conn, NEXT)
+
+    # odniesienie: ta sama historia, w której tydzień WEEK nigdy nie był rozesłany
+    ref = db.connect(":memory:")
+    try:
+        ref_ids = [e.id for e in add_db_employees(ref, 7)]
+        assert ref_ids == ids
+        publish_week(ref, PREV, make_rotation_schedule(ref_ids))
+        cycle.start_collecting(ref, db.get_or_create_week(ref, WEEK).id)
+        expected = db.build_history(ref, NEXT)
+    finally:
+        ref.close()
+    assert after.prev_sunday_evening == frozenset()
+    assert after.weekend_shift_counts == expected.weekend_shift_counts
+    assert after.weekend_shift_counts != before.weekend_shift_counts
+
+
+@pytest.mark.parametrize("next_state", ["GENERATED", "PUBLISHED"])
+def test_clear_blocked_when_next_week_has_schedule(conn, week, next_state):
+    to_published(conn, week.id)
+    nxt = _generated_next(conn, week.id)
+    if next_state == "PUBLISHED":
+        cycle.publish(conn, nxt.id, acknowledge_violations=True)
+    with pytest.raises(CycleError, match="Kolejny tydzień"):
+        cycle.clear_schedule(conn, week.id)
+    assert status_of(conn, week.id) is WeekStatus.PUBLISHED
+    assert db.has_schedule(conn, week.id)
+
+
+@pytest.mark.parametrize("next_state", ["DRAFT", "COLLECTING"])
+def test_clear_allowed_when_next_week_has_no_schedule(conn, week, next_state):
+    to_published(conn, week.id)
+    nxt = cycle.plan_next_week(conn, week.id)
+    if next_state == "COLLECTING":
+        cycle.start_collecting(conn, nxt.id)
+    out = cycle.clear_schedule(conn, week.id)
+    assert out.was_published and status_of(conn, week.id) is WeekStatus.COLLECTING
+
+
+def test_next_week_cannot_be_generated_after_previous_withdrawn(conn, week):
+    to_published(conn, week.id)
+    nxt = cycle.plan_next_week(conn, week.id)
+    cycle.start_collecting(conn, nxt.id)
+    cycle.clear_schedule(conn, week.id)
+    with pytest.raises(CycleError, match="Najpierw opublikuj"):
+        cycle.close_and_generate(conn, nxt.id, SETTINGS)
+
+
+@pytest.mark.parametrize("state", ["GENERATED", "PUBLISHED", "PUBLISHED_NEEDS_RESEND"])
+def test_available_actions_include_clear_for_future_week_with_schedule(conn, week, state):
+    STATE_BUILDERS[state](conn, week.id)
+    assert cycle.CLEAR in cycle.available_actions(db.get_week_by_id(conn, week.id))
+
+
+@pytest.mark.parametrize("state", ["DRAFT", "COLLECTING"])
+def test_available_actions_exclude_clear_without_schedule(conn, week, state):
+    STATE_BUILDERS[state](conn, week.id)
+    assert cycle.CLEAR not in cycle.available_actions(db.get_week_by_id(conn, week.id))
+
+
+def test_available_actions_exclude_clear_for_current_week(conn, week):
+    current = db.get_week(conn, PREV)
+    assert current.status is WeekStatus.PUBLISHED
+    assert cycle.CLEAR not in cycle.available_actions(current)
+
+
+@pytest.mark.parametrize("today", [WEEK, WEEK + timedelta(days=3), WEEK + timedelta(days=7)])
+def test_available_actions_exclude_clear_once_week_started(conn, week, today):
+    to_generated(conn, week.id)
+    assert cycle.CLEAR not in cycle.available_actions(db.get_week_by_id(conn, week.id), today=today)
+
+
+def test_available_actions_include_clear_day_before_week(conn, week):
+    to_generated(conn, week.id)
+    assert cycle.CLEAR in cycle.available_actions(db.get_week_by_id(conn, week.id), today=WEEK - timedelta(days=1))
+
+
+@pytest.mark.parametrize("state", list(STATE_BUILDERS))
+def test_clear_allowed_iff_listed_in_available_actions(conn, week, state):
+    STATE_BUILDERS[state](conn, week.id)
+    allowed = cycle.CLEAR in cycle.available_actions(db.get_week_by_id(conn, week.id))
+    try:
+        cycle.clear_schedule(conn, week.id)
+        raised = False
+    except CycleError:
+        raised = True
+    assert raised is not allowed
+
+
+def test_clear_race_schedule_edited_between_read_and_write(conn, week, ids, monkeypatch):
+    to_generated(conn, week.id)
+    original = db.clear_schedule
+
+    def edit_first(c, week_id, *args, **kwargs):
+        db.set_slot(c, week_id, MON_M, [ids[5], ids[6]])  # ktoś poprawił grafik w międzyczasie
+        return original(c, week_id, *args, **kwargs)
+
+    monkeypatch.setattr(db, "clear_schedule", edit_first)
+    with pytest.raises(CycleError, match="w międzyczasie"):
+        cycle.clear_schedule(conn, week.id)
+    assert status_of(conn, week.id) is WeekStatus.GENERATED
+    assert db.load_schedule(conn, week.id).employees_on(MON_M) == sorted([ids[5], ids[6]])
+
+
+def test_clear_race_published_in_between_reports_withdrawal(conn, week, ids, monkeypatch):
+    """Grafik rozesłany między odczytem a zapisem: czyszczenie musi go potraktować jako wycofanie."""
+    link_telegram(conn, ids[0], 1001)
+    to_generated(conn, week.id)
+    original = db.clear_schedule
+
+    def publish_first(c, week_id, *args, **kwargs):
+        assert cycle.publish(c, week_id, acknowledge_violations=True).published
+        return original(c, week_id, *args, **kwargs)
+
+    monkeypatch.setattr(db, "clear_schedule", publish_first)
+    try:
+        out = cycle.clear_schedule(conn, week.id)
+    except CycleError:
+        assert status_of(conn, week.id) is WeekStatus.PUBLISHED  # odrzucone: grafik nietknięty
+        return
+    assert out.was_published and out.recipients == {ids[0]: 1001}
+    assert week_row(conn, week.id)["withdrawals"] == 1
+
+
+def test_clear_race_next_week_generated_in_between(conn, week, ids, monkeypatch):
+    """Kolejny tydzień ułożony między sprawdzeniem blokady a zapisem: wycofanie nie może przejść,
+    bo grafik kolejnego tygodnia liczył odpoczynek po niedzieli tego tygodnia."""
+    to_published(conn, week.id)
+    nxt = cycle.plan_next_week(conn, week.id)
+    cycle.start_collecting(conn, nxt.id)
+    original = db.clear_schedule
+
+    def generate_next_first(c, week_id, *args, **kwargs):
+        assert cycle.close_and_generate(c, nxt.id, SETTINGS).generated
+        return original(c, week_id, *args, **kwargs)
+
+    monkeypatch.setattr(db, "clear_schedule", generate_next_first)
+    with pytest.raises(CycleError):
+        cycle.clear_schedule(conn, week.id)
+    assert status_of(conn, week.id) is WeekStatus.PUBLISHED
+
+
+# =============================================================================
+# E. Konto Telegram: request_link, linkable_employees, unlink_telegram
+# =============================================================================
+
+STRANGER = 7777
+
+
+def test_linkable_employees_are_active_without_account(conn, ids):
+    link_telegram(conn, ids[0], 1001)
+    db.deactivate_employee(conn, ids[1])
+    assert [e.id for e in cycle.linkable_employees(conn)] == ids[2:]
+
+
+def test_linkable_employees_include_employee_with_pending_request(conn, ids):
+    db.create_link_request(conn, STRANGER, STRANGER, None, ids[0])
+    assert ids[0] in [e.id for e in cycle.linkable_employees(conn)]
+
+
+def test_request_link_creates_pending_request_and_returns_employee(conn, ids):
+    employee = cycle.request_link(conn, STRANGER, STRANGER + 1, "fikcyjny_login", ids[3])
+    assert employee.id == ids[3] and employee.name == db.get_employee(conn, ids[3]).name
+    pending = db.pending_link_for(conn, STRANGER)
+    assert (pending.employee_id, pending.telegram_chat_id, pending.telegram_username) == (
+        ids[3], STRANGER + 1, "fikcyjny_login")
+
+
+def test_request_link_from_already_linked_account_raises(conn, ids):
+    link_telegram(conn, ids[0], STRANGER)
+    with pytest.raises(CycleError, match="już powiązane"):
+        cycle.request_link(conn, STRANGER, STRANGER, None, ids[3])
+    assert db.pending_link_for(conn, STRANGER) is None
+
+
+def test_request_link_for_inactive_employee_raises(conn, ids):
+    db.deactivate_employee(conn, ids[3])
+    with pytest.raises(CycleError, match="Nie ma takiej osoby"):
+        cycle.request_link(conn, STRANGER, STRANGER, None, ids[3])
+    assert db.pending_link_for(conn, STRANGER) is None
+
+
+def test_request_link_for_unknown_employee_raises(conn, ids):
+    with pytest.raises(CycleError, match="Nie ma takiej osoby"):
+        cycle.request_link(conn, STRANGER, STRANGER, None, 999)
+
+
+def test_request_link_for_employee_with_account_raises(conn, ids):
+    link_telegram(conn, ids[0], 1001)
+    with pytest.raises(CycleError, match="ma już powiązane konto"):
+        cycle.request_link(conn, STRANGER, STRANGER, None, ids[0])
+    assert db.pending_link_for(conn, STRANGER) is None
+
+
+def test_request_link_second_pending_request_raises(conn, ids):
+    cycle.request_link(conn, STRANGER, STRANGER, None, ids[3])
+    with pytest.raises(CycleError):
+        cycle.request_link(conn, STRANGER, STRANGER, None, ids[4])
+    assert db.pending_link_for(conn, STRANGER).employee_id == ids[3]
+
+
+def test_unlink_telegram_returns_chat_id(conn, ids):
+    link_telegram(conn, ids[0], 1001)
+    assert cycle.unlink_telegram(conn, ids[0]) == 1001
+    assert ids[0] not in db.telegram_chat_ids(conn)
+    assert db.employee_by_telegram(conn, 1001) is None
+
+
+def test_unlink_telegram_without_account_raises(conn, ids):
+    with pytest.raises(CycleError, match="nie ma powiązanego"):
+        cycle.unlink_telegram(conn, ids[0])
+
+
+def test_unlink_telegram_unknown_employee_raises(conn, ids):
+    with pytest.raises(CycleError):
+        cycle.unlink_telegram(conn, 999)
+
+
+def test_unlink_telegram_inactive_employee_raises_and_keeps_link(conn, ids):
+    link_telegram(conn, ids[0], 1001)
+    db.deactivate_employee(conn, ids[0])
+    with pytest.raises(CycleError, match="aktywnego"):
+        cycle.unlink_telegram(conn, ids[0])
+    row = conn.execute("SELECT telegram_chat_id FROM employees WHERE id = ?", (ids[0],)).fetchone()
+    assert row[0] == 1001
+
+
+def test_unlinked_employee_can_request_link_again_and_be_relinked(conn, ids):
+    link_telegram(conn, ids[0], 1001)
+    cycle.unlink_telegram(conn, ids[0])
+    assert ids[0] in [e.id for e in cycle.linkable_employees(conn)]
+
+    cycle.request_link(conn, 1001, 1001, None, ids[0])
+    db.confirm_link(conn, db.pending_link_for(conn, 1001).id)
+
+    assert db.telegram_chat_ids(conn) == {ids[0]: 1001}
+    assert db.employee_by_telegram(conn, 1001).id == ids[0]
+
+
+def test_unlinked_employee_gets_no_grid_when_collecting_starts(conn, week, ids):
+    link_telegram(conn, ids[0], 1001)
+    link_telegram(conn, ids[1], 1002)
+    cycle.unlink_telegram(conn, ids[0])
+    assert cycle.start_collecting(conn, week.id) == {ids[1]: 1002}
+
+
+# =============================================================================
+# F. Uwaga ze szkicu przy wysyłaniu preferencji (use_note_draft)
+# =============================================================================
+
+
+def test_submit_with_note_draft_saves_and_returns_draft(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.save_note_draft(conn, week.id, ids[0], "w czwartek od 12")
+    out = cycle.submit_preferences(conn, week.id, Preferences(ids[0], grid={}, note="stara"), SETTINGS,
+                                   use_note_draft=True)
+    assert out.note == "w czwartek od 12"
+    assert db.load_preferences(conn, week.id)[ids[0]].note == "w czwartek od 12"
+    assert db.note_draft(conn, week.id, ids[0]) == ""
+
+
+def test_submit_without_flag_uses_prefs_note(conn, week, ids):
+    to_collecting(conn, week.id)
+    cycle.save_note_draft(conn, week.id, ids[0], "ze szkicu")
+    out = cycle.submit_preferences(conn, week.id, Preferences(ids[0], grid={}, note="z formularza"), SETTINGS)
+    assert out.note == "z formularza"
+    assert db.load_preferences(conn, week.id)[ids[0]].note == "z formularza"
+
+
+def test_submit_with_note_draft_returns_note_also_when_it_triggers_generation(conn, week, ids):
+    to_collecting(conn, week.id)
+    for eid in ids[1:]:
+        cycle.submit_preferences(conn, week.id, make_preferences(eid), SETTINGS)
+    cycle.save_note_draft(conn, week.id, ids[0], "ostatnia uwaga")
+    out = cycle.submit_preferences(conn, week.id, make_preferences(ids[0]), SETTINGS, use_note_draft=True)
+    assert out.auto_generate is not None and out.auto_generate.generated
+    assert out.note == "ostatnia uwaga"
+    assert blocking_violations(week_violations(conn, week.id)) == []
+
+
+# --- wyścigi czyszczenia z układaniem kolejnego tygodnia i z ręczną edycją -------------
+
+
+def test_clear_during_next_week_generation_does_not_save_next_week(conn, week, ids, monkeypatch):
+    """Tydzień N wyczyszczony w trakcie liczenia N+1: wynik solvera opiera się na wycofanej niedzieli,
+    więc nie może się zapisać (inaczej N+1 miałby grafik, a N nie dałoby się już wyczyścić)."""
+    to_published(conn, week.id)
+    nxt = cycle.plan_next_week(conn, week.id)
+    cycle.start_collecting(conn, nxt.id)
+    real_solve = cycle.solve
+    cleared = []
+
+    def solve_while_clearing(*args, **kwargs):
+        if not cleared:
+            cycle.clear_schedule(conn, week.id)
+            cleared.append(True)
+        return real_solve(*args, **kwargs)
+
+    monkeypatch.setattr(cycle, "solve", solve_while_clearing)
+    with pytest.raises(CycleError, match="Najpierw opublikuj"):
+        cycle.close_and_generate(conn, nxt.id, SETTINGS)
+    assert status_of(conn, nxt.id) is WeekStatus.COLLECTING
+    assert not db.has_schedule(conn, nxt.id)
+    assert status_of(conn, week.id) is WeekStatus.COLLECTING
+
+
+def test_input_snapshot_tracks_previous_week(conn, week, ids):
+    to_published(conn, week.id)
+    nxt = cycle.plan_next_week(conn, week.id)
+    before = db.input_snapshot(conn, nxt.id)
+    cycle.clear_schedule(conn, week.id)
+    assert db.input_snapshot(conn, nxt.id) != before
+
+
+def test_edit_after_clear_is_rejected_and_leaves_no_assignments(conn, week, ids, monkeypatch):
+    """edit_slot sprawdził status, a zanim zapisał, grafik został wyczyszczony."""
+    to_generated(conn, week.id)
+    real_set_slot = db.set_slot
+
+    def clear_first(c, week_id, *args, **kwargs):
+        cycle.clear_schedule(c, week_id)
+        return real_set_slot(c, week_id, *args, **kwargs)
+
+    monkeypatch.setattr(db, "set_slot", clear_first)
+    with pytest.raises(CycleError, match="wyczyszczony"):
+        cycle.edit_slot(conn, week.id, Slot(0, Shift.MORNING), ids[:2])
+    assert not db.has_schedule(conn, week.id)
+    assert status_of(conn, week.id) is WeekStatus.COLLECTING
