@@ -520,8 +520,20 @@ def test_set_slot_with_duplicate_employee_raises(conn):
         db.set_slot(conn, week.id, MON_M, [1, 1])
 
 
-def test_is_empty_false_when_weeks_exist_without_employees(conn):
+def test_is_empty_true_when_only_empty_draft_week_exists(conn):
+    # samo otwarcie panelu zakłada pusty tydzień DRAFT; to nie blokuje `--demo`
     db.get_or_create_week(conn, WEEK)
+    assert db.is_empty(conn) is True
+
+
+def test_is_empty_false_when_non_draft_week_exists_without_employees(conn):
+    week = db.get_or_create_week(conn, WEEK)
+    db.set_week_status(conn, week.id, WeekStatus.COLLECTING)
+    assert db.is_empty(conn) is False
+
+
+def test_is_empty_false_when_employee_exists(conn):
+    add_db_employees(conn, 1)
     assert db.is_empty(conn) is False
 
 
@@ -1087,3 +1099,11 @@ def test_migration_v3_adds_hourly_rate_with_default(db_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
     finally:
         conn.close()
+
+
+def test_is_empty_false_when_draft_week_has_empty_shift(conn):
+    week = db.get_or_create_week(conn, WEEK)
+    with conn:
+        conn.execute("INSERT INTO empty_shifts (week_id, day, shift, reason) VALUES (?, 0, 'MORNING', 'x')",
+                     (week.id,))
+    assert db.is_empty(conn) is False

@@ -85,3 +85,34 @@ def test_seed_demo_is_atomic_when_solver_fails(conn, monkeypatch):
 
     assert db.is_empty(conn) is True
     assert conn.execute("SELECT COUNT(*) FROM weeks").fetchone()[0] == 0
+
+
+def test_seed_demo_after_panel_created_empty_draft_weeks(conn):
+    # `uv run grafik` + otwarcie panelu bez dodawania danych, potem `--demo`
+    for w in (PLANNED, HISTORY_WEEKS[1]):
+        db.get_or_create_week(conn, w)
+
+    assert seed.seed_demo(conn, today=TODAY) == PLANNED
+    statuses = {w: db.get_week(conn, w).status for w in [*HISTORY_WEEKS, PLANNED]}
+    assert statuses == {HISTORY_WEEKS[0]: WeekStatus.PUBLISHED, HISTORY_WEEKS[1]: WeekStatus.PUBLISHED,
+                        PLANNED: WeekStatus.DRAFT}
+
+
+def test_seed_demo_leaves_empty_draft_week_after_planned_untouched(conn):
+    later = PLANNED + timedelta(days=7)
+    db.get_or_create_week(conn, later)
+
+    seed.seed_demo(conn, today=TODAY)
+    assert db.get_week(conn, later).status == WeekStatus.DRAFT
+
+
+def test_seed_demo_failure_after_panel_drafts_leaves_database_empty(conn, monkeypatch):
+    db.get_or_create_week(conn, PLANNED)
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("symulowana awaria solvera")
+
+    monkeypatch.setattr(seed, "solve", failing)
+    with pytest.raises(RuntimeError, match="symulowana"):
+        seed.seed_demo(conn, today=TODAY)
+    assert db.is_empty(conn) is True

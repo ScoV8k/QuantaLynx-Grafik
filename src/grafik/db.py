@@ -246,8 +246,14 @@ def _now() -> str:
 
 
 def is_empty(conn: sqlite3.Connection) -> bool:
-    """Brak pracowników i tygodni (np. przed załadowaniem danych demo)."""
-    q = "SELECT (SELECT COUNT(*) FROM employees) + (SELECT COUNT(*) FROM weeks)"
+    """Brak danych użytkownika (np. przed załadowaniem danych demo).
+
+    Pusty tydzień DRAFT nie jest danymi: panel zakłada go już przy samym otwarciu.
+    Bez pracowników taki tydzień nie ma preferencji ani przydziałów.
+    """
+    q = ("SELECT (SELECT COUNT(*) FROM employees)"
+         " + (SELECT COUNT(*) FROM weeks WHERE status != 'DRAFT')"
+         " + (SELECT COUNT(*) FROM empty_shifts)")
     return conn.execute(q).fetchone()[0] == 0
 
 

@@ -1,0 +1,209 @@
+
+❯ <ide_opened_file>The user opened the file
+  /Users/mikolaj/Projects/Quanta_Grafik/README.md in the IDE. This may or may
+  not be related to the current task.</ide_opened_file>
+
+❯ Uruchamiam uv run grafik (bez demo), otwieram panel, niczego nie dodaję i
+  zamykam aplikację. Potem uv run grafik --demo wypisuje „Baza zawiera już
+  dane, pomijam ładowanie demo.”
+
+  Przyczyna: otwarcie panelu zapisuje w tabeli weeks pusty tydzień DRAFT. Chcę
+  żeby zrobienie tego jednak ładowało dane z bazy - tylko w tym warunku.
+
+  Searched for 1 pattern, ran 3 shell commands (ctrl+o to expand)
+
+⏺ Update(src/grafik/db.py)
+  ⎿  Added 8 lines, removed 2 lines
+      246 
+      247 
+      248  def is_empty(conn: sqlite3.Connection) -> bool:
+      249 -    """Brak pracowników i tygodni (np. przed załadowaniem dany
+          -ch demo)."""                                                  
+      250 -    q = "SELECT (SELECT COUNT(*) FROM employees) + (SELECT COU
+          -NT(*) FROM weeks)"                                            
+      249 +    """Brak danych użytkownika (np. przed załadowaniem danych 
+          +demo).                                                        
+      250 +                                                              
+      251 +    Pusty tydzień DRAFT nie jest danymi: panel zakłada go już 
+          +przy samym otwarciu.                                          
+      252 +    Bez pracowników taki tydzień nie ma preferencji ani przydz
+          +iałów.                                                        
+      253 +    """                                                       
+      254 +    q = ("SELECT (SELECT COUNT(*) FROM employees)"            
+      255 +         " + (SELECT COUNT(*) FROM weeks WHERE status != 'DRAF
+          +T')"                                                          
+      256 +         " + (SELECT COUNT(*) FROM empty_shifts)")            
+      257      return conn.execute(q).fetchone()[0] == 0
+      258 
+      259 
+
+⏺ Update(tests/test_db.py)
+  ⎿  Added 13 lines, removed 1 line
+      520          db.set_slot(conn, week.id, MON_M, [1, 1])
+      521 
+      522 
+      523 -def test_is_empty_false_when_weeks_exist_without_employees(con
+          -n):                                                           
+      523 +def test_is_empty_true_when_only_empty_draft_week_exists(conn)
+          +:                                                             
+      524 +    # samo otwarcie panelu zakłada pusty tydzień DRAFT; to nie
+          + blokuje `--demo`                                             
+      525      db.get_or_create_week(conn, WEEK)
+      526 +    assert db.is_empty(conn) is True                          
+      527 +                                                              
+      528 +                                                              
+      529 +def test_is_empty_false_when_non_draft_week_exists_without_emp
+          +loyees(conn):                                                 
+      530 +    week = db.get_or_create_week(conn, WEEK)                  
+      531 +    db.set_week_status(conn, week.id, WeekStatus.COLLECTING)  
+      532      assert db.is_empty(conn) is False
+      533 
+      534 
+      535 +def test_is_empty_false_when_employee_exists(conn):           
+      536 +    add_db_employees(conn, 1)                                 
+      537 +    assert db.is_empty(conn) is False                         
+      538 +                                                              
+      539 +                                                              
+      540  # ============================================================
+           =================
+      541  # C. Dopisane przy poprawkach: miniony tydzień, korekta bieżąc
+           ego, normalizacja
+      542  # ============================================================
+           =================
+
+⏺ Poprawiłem db.is_empty, teraz dodaję test seeda na bazie z pustym tygodniem
+  DRAFT i uruchamiam testy.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Naprawione: uv run grafik --demo ładuje teraz dane demo także wtedy, gdy
+  wcześniej tylko otworzyłeś panel. Wszystkie testy przechodzą (870).
+
+  Zmiana: db.py:248 (src/grafik/db.py#L248). is_empty uznaje bazę za pustą, gdy
+  nie ma pracowników, nie ma tygodni w stanie innym niż DRAFT i nie ma
+  zapisanych pustych zmian. Pusty tydzień DRAFT, który panel tworzy przy
+  otwarciu, nie blokuje już demo. W każdym innym przypadku dalej pojawia się
+  komunikat „Baza zawiera już dane…”. Gdy nie ma pracowników, tydzień DRAFT nie
+  może mieć preferencji ani przydziałów, bo te wymagają pracownika. Dlatego nic
+  nie zostanie nadpisane.
+
+  Seed nie wymagał zmian, bo get_or_create_week używa INSERT OR IGNORE.
+  Istniejące puste tygodnie są wykorzystywane i dostają właściwe statusy.
+
+  Testy:
+  - W test_db.py (tests/test_db.py) stary test
+    test_is_empty_false_when_weeks_exist_without_employees sprawdzał dokładnie
+    dotychczasowe zachowanie, więc zastąpiłem go trzema nowymi: sam pusty
+    tydzień DRAFT oznacza pustą bazę, a tydzień COLLECTING bez pracowników albo
+    dodany pracownik już nie.
+  - W test_seed.py (tests/test_seed.py) nowy test odtwarza twój przypadek:
+    najpierw puste tygodnie DRAFT, potem seed_demo. Sprawdza, że oba tygodnie
+    historii są opublikowane, a planowany zostaje DRAFT.
+
+  Nic nie commitowałem. W drzewie wisi też twoja wcześniejsza zmiana w PLAN.md.
+  Jeśli chcesz, przed commitem puszczę reviewer.
+
+❯ sprawdźmy to reviewerem
+
+⏺ reviewer(Review is_empty demo fix)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+⏺ Reviewer sprawdza teraz zmianę w is_empty. Patrzy, czy nowy warunek nie uzna
+  za pustą bazy, w której są prawdziwe dane, czy seed działa na już istniejących
+  tygodniach DRAFT i jakich testów brakuje. Wyniki przekażę, gdy skończy.
+
+› Message from reviewer
+  Przejrzałem zmianę w `is_empty` i nie znalazłem nic krytycznego. Warunek jest
+  ścisły, a demo ładuje się poprawnie także wtedy, gdy panel założył już puste
+  tygodnie DRAFT.
+
+  **Krytyczne:** brak.
+
+  **1. Czy warunek jest ścisły**
+  - Pracownicy nigdy nie są usuwani na stałe. `deactivate_employee`
+  (/Users/mikolaj/Projects/Quanta_Grafik/src/grafik/db.py:299) ustawia tylko
+  `active = 0`, a w `src/` nie ma żadnego `DELETE FROM employees`. `connect()`
+  włącza `PRAGMA foreign_keys = ON` (db.py:185). Każda baza, w której ktoś
+  kiedykolwiek dodał pracownika, zostaje więc uznana za niepustą.
+  - Tabele preferences, preference_cells, note_drafts, assignments i
+  link_requests wymagają `employee_id` z kluczem obcym. Bez pracowników tydzień
+  DRAFT może mieć treść tylko w `empty_shifts`, a ta tabela jest liczona w
+  warunku.
+  - Tydzień nie wraca do DRAFT. `clear_schedule` (db.py:735) przenosi go do
+  COLLECTING, a `cycle` przechodzi tylko z DRAFT do COLLECTING. Nie istnieje
+  więc tydzień DRAFT po wycofaniu (`withdrawals > 0`).
+  - Jedyny ślad, którego warunek nie widzi, to tydzień DRAFT z
+  `schedule_revision > 0`, który zostaje po `set_slot` (db.py:723) wywołanym bez
+  pracowników i bez trwałego wiersza. Taki tydzień nie zawiera żadnych danych,
+  więc nie ma to znaczenia.
+
+  **2. Demo na bazie z pustymi tygodniami DRAFT**
+  - `get_or_create_week` używa `INSERT OR IGNORE`, więc istniejący tydzień
+  historii przechodzi DRAFT → GENERATED → PUBLISHED. Trigger
+  `weeks_published_is_final` nie przeszkadza, bo działa tylko na wyjściu z
+  PUBLISHED.
+  - `build_history` bierze wyłącznie tygodnie PUBLISHED, więc puste tygodnie
+  DRAFT starsze niż okno historii albo dalsze niż planowany jej nie zmieniają.
+  Tygodnie późniejsze niż planowany zostają nietknięte jako DRAFT.
+  - Gdy seed się nie uda, `_wipe`
+  (/Users/mikolaj/Projects/Quanta_Grafik/src/grafik/seed.py:70) usuwa wszystkie
+  tygodnie, także puste DRAFT-y założone wcześniej przez panel. Nic nie ginie,
+  bo panel założy je ponownie. Docstring „seed działa tylko na pustej bazie”
+  jest nadal prawdziwy w nowym znaczeniu „pustej”.
+  - `_wipe` nie czyści `note_drafts`. To nie jest błąd, bo seed nie tworzy tych
+  wierszy, a przy pustej bazie ich nie ma.
+
+  **3. Inne miejsca używające `is_empty`**
+  Są tylko dwa: /Users/mikolaj/Projects/Quanta_Grafik/src/grafik/main.py:28 i
+  seed.py:39. Oba dotyczą decyzji o ładowaniu demo, więc nowe znaczenie do nich
+  pasuje.
+
+  **4. Brakujące testy (ważne, ale niewielkie)**
+  - Brak testu, że `is_empty` zwraca False, gdy bez pracowników istnieje tylko
+  wiersz w `empty_shifts` w tygodniu DRAFT. Ta gałąź warunku nie jest teraz
+  sprawdzana.
+  - Brak testu seedu, gdy przed nim istnieje pusty DRAFT dalszy niż planowany
+  tydzień (np. planowany + 7 dni). Ten tydzień powinien pozostać DRAFT.
+  - Brak testu atomowości (zawodzący solver) z wcześniej istniejącymi pustymi
+  tygodniami DRAFT. Po błędzie `is_empty` powinno nadal zwracać True.
+  - Opcjonalnie: smoke test `main` z `--demo` na bazie z samym pustym DRAFT-em,
+  żeby sprawdzić, że nie wypisuje komunikatu „pomijam”.
+
+  **Drobne:** brak.
+
+  **Wynik testów:** `uv run pytest -q` → 870 passed, 8 warnings w 15.40 s.
+
+⏺ Reviewer nie znalazł błędów i wskazał trzy brakujące testy. Dopisuję je.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Agent "Review is_empty demo fix" finished · 53s
+
+⏺ Reviewer nie znalazł błędów w zmianie is_empty, więc poprawka jest gotowa do
+  commita. Wszystkie testy przechodzą (873).
+
+  Sprawdził przede wszystkim, czy nowy warunek nie uzna za pustą bazy z
+  prawdziwymi danymi. To się nie zdarzy:
+  - Pracownicy nie są usuwani, tylko dezaktywowani. Baza, do której ktoś
+    kiedykolwiek dodał pracownika, nie jest więc nigdy uznana za pustą.
+  - Bez pracowników tydzień DRAFT nie ma czego przechowywać. Preferencje,
+    przydziały, notatki i prośby o powiązanie wymagają pracownika, a jedyny
+    wyjątek, puste zmiany (empty_shifts), jest uwzględniony w warunku.
+  - Demo działa na już istniejących pustych tygodniach. Tygodnie historii
+    przechodzą z DRAFT do PUBLISHED, a tydzień późniejszy niż planowany zostaje
+    DRAFT. Gdy ładowanie się nie uda, baza zostaje wyczyszczona, w tym puste
+    tygodnie z panelu, a panel założy je ponownie.
+
+  Dopisałem trzy testy, których brak wskazał:
+  - W test_db.py (tests/test_db.py): baza bez pracowników, ale z pustą zmianą w
+    tygodniu DRAFT, nie jest pusta.
+  - W test_seed.py (tests/test_seed.py): pusty tydzień DRAFT późniejszy niż
+    planowany pozostaje DRAFT po załadowaniu demo.
+  - W test_seed.py (tests/test_seed.py): gdy ładowanie demo zawiedzie, a panel
+    wcześniej założył pusty tydzień, baza zostaje pusta.
+
+  Nie dodałem proponowanego przez niego testu uv run grafik --demo od startu do
+  końca, bo testy wyżej pokrywają tę samą logikę.
+
+  Nic nie commitowałem. Jeśli chcesz commita, zrobię go z poprawką i testami bez
+  twojej zmiany w PLAN.md, chyba że wolisz dołączyć ją do tego samego commita.
