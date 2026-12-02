@@ -38,7 +38,7 @@ Daty w testach: `db._today()` ustalane w `conftest.py` (TODAY = 2026-11-30); kod
 - Wiadomości commitów po angielsku (tryb rozkazujący, np. "Add solver timeout").
 - **README.md piszę sam.** Nie edytuj go bez wyraźnej prośby.
 - Tylko fikcyjne nazwiska i dane.
-- Aplikacja musi działać bez tokenu Telegrama (tryb symulatora).
+- Aplikacja musi działać bez tokenu Telegrama (preferencje ręczne w panelu).
 - Nowa zależność tylko z jednozdaniowym uzasadnieniem.
 - Gdy wymaganie jest niejasne, pytaj, zamiast zgadywać.
 - Trzymamy się [PLAN.md](PLAN.md), ale wolno od niego odejść, gdy implementacja tego wymaga. Wtedy jawnie poinformuj użytkownika, co i dlaczego się zmieniło.

@@ -24,6 +24,7 @@ from conftest import (
 from grafik import db
 from grafik.domain import (
     ALL_SLOTS,
+    HOURLY_RATE_PLN,
     Availability,
     Preferences,
     Shift,
@@ -930,7 +931,7 @@ def test_migration_v2_adds_withdrawals_column_and_bumps_version(v2_db):
     try:
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(weeks)")}
         assert "withdrawals" in columns
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3 == db.SCHEMA_VERSION
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
     finally:
         conn.close()
 
@@ -1046,3 +1047,43 @@ def test_save_preferences_without_flag_uses_prefs_note(conn, staff_ids):
     note = db.save_preferences(conn, week.id, Preferences(staff_ids[0], grid={}, note="z obiektu"))
     assert note == "z obiektu"
     assert db.load_preferences(conn, week.id)[staff_ids[0]].note == "z obiektu"
+
+
+# --- stawka godzinowa (v4) ------------------------------------------------------
+
+
+def test_new_employee_gets_default_hourly_rate(conn):
+    e = db.add_employee(conn, "Ala Testowa")
+    assert db.get_employee(conn, e.id).hourly_rate == HOURLY_RATE_PLN
+
+
+def test_update_employee_changes_only_hourly_rate(conn):
+    e = db.add_employee(conn, "Ala Testowa", 24)
+    db.update_employee(conn, e.id, hourly_rate=45)
+    got = db.get_employee(conn, e.id)
+    assert (got.name, got.weekly_hours_limit, got.hourly_rate) == ("Ala Testowa", 24, 45)
+
+
+def test_negative_hourly_rate_rejected_by_schema(conn):
+    e = db.add_employee(conn, "Ala Testowa")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.update_employee(conn, e.id, hourly_rate=-1)
+
+
+def test_migration_v3_adds_hourly_rate_with_default(db_path):
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT NOT NULL,"
+        " weekly_hours_limit INTEGER NOT NULL DEFAULT 40, active INTEGER NOT NULL DEFAULT 1,"
+        " telegram_user_id INTEGER UNIQUE, telegram_chat_id INTEGER, created_at TEXT NOT NULL);"
+        "INSERT INTO employees (name, weekly_hours_limit, created_at) VALUES ('Ala Testowa', 32, 'x');"
+        "PRAGMA user_version = 3;"
+    )
+    raw.close()
+    conn = db.connect(db_path)
+    try:
+        (e,) = db.list_employees(conn)
+        assert (e.name, e.weekly_hours_limit, e.hourly_rate) == ("Ala Testowa", 32, HOURLY_RATE_PLN)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+    finally:
+        conn.close()

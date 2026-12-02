@@ -9,7 +9,7 @@
       <a class="iconbtn" href="/statystyki?miesiac={{ next }}" aria-label="Następny miesiąc"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
     </div>
     {% if ms.weeks_missing and ms.weeks_counted %}
-      <p class="small muted">Bez rozesłanego grafiku (nie liczą się): {% for w in ms.weeks_missing %}{{ week_range(w) }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+      <p class="small muted">Bez grafików: {% for w in ms.weeks_missing %}{{ week_range(w) }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
     {% endif %}
   </div>
 </section>
@@ -28,7 +28,7 @@
   <div class="kpi">
     <span class="eyebrow">Wynagrodzenia</span>
     <span class="kpi__value">{{ pln(ms.total_pay) }}</span>
-    <span class="kpi__sub">stawka {{ rate }} zł/h</span>
+    <span class="kpi__sub">według stawek pracowników</span>
   </div>
 </section>
 
@@ -39,6 +39,7 @@
         <tr>
           <th scope="col">Pracownik</th>
           <th scope="col" class="num-cell">Godziny</th>
+          <th scope="col" title="Bieżąca stawka – liczy się nią każdy miesiąc">Stawka</th>
           <th scope="col" class="num-cell">Wynagrodzenie</th>
           <th scope="col" class="num-cell" title="W ilu tygodniach osoba wysłała preferencje">Odpowiedzi</th>
           <th scope="col" class="num-cell" title="Pola „wolę nie” zgłoszone w dniach tego miesiąca">„Wolę nie”</th>
@@ -50,6 +51,14 @@
           <tr>
             <th scope="row">{{ r.employee.name }}{% if not r.active %} <span class="badge">nieaktywny(a)</span>{% endif %}</th>
             <td class="num-cell"><strong>{{ r.hours }} h</strong></td>
+            <td>
+              <form class="inline" method="post" action="/statystyki/{{ r.employee.id }}/stawka">
+                <input type="hidden" name="miesiac" value="{{ miesiac }}">
+                <input class="num" type="number" name="rate" value="{{ r.employee.hourly_rate }}" min="0" max="{{ max_rate }}" step="1" aria-label="Stawka – {{ r.employee.name }}" data-dirty-save>
+                <span class="muted small">zł/h</span>
+                <button class="btn btn--sm btn--ghost" type="submit">Zapisz</button>
+              </form>
+            </td>
             <td class="num-cell">{{ pln(r.pay) }}</td>
             <td class="num-cell {% if r.responded_weeks < ms.weeks_counted|length %}text-warn{% endif %}">{{ r.responded_weeks }}/{{ ms.weeks_counted|length }}</td>
             <td class="num-cell">{{ r.prefer_not_marked }}</td>
@@ -61,6 +70,7 @@
         <tr>
           <th scope="row">Razem</th>
           <td class="num-cell"><strong>{{ ms.total_hours }} h</strong></td>
+          <td></td>
           <td class="num-cell"><strong>{{ pln(ms.total_pay) }}</strong></td>
           <td></td><td></td><td></td>
         </tr>
@@ -69,6 +79,6 @@
   </div>
 </section>
 
-<p class="hint">Liczą się tylko rozesłane grafiki w wersji końcowej (z ręcznymi poprawkami), także tygodnie jeszcze nieprzepracowane. Osoby nieaktywne pokazujemy, jeśli w tym miesiącu pracowały. Zmiana należy do miesiąca według swojej daty, więc tydzień na przełomie miesięcy dzieli się między oba. „Odpowiedzi”: w ilu tygodniach z grafikiem osoba wysłała preferencje; kto nie odpowiedział, nie ma zgłoszonych „wolę nie” ani „nie mogę”.</p>
+<p class="hint">Liczą się tylko rozesłane grafiki w wersji końcowej.</p>
 {% endif %}
 {% endblock %}

@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}Symulator{% endblock %}
+{% block title %}Preferencje ręczne{% endblock %}
 {% block content %}
 <section class="head">
   <div class="head__main stack-xs">
-    <h1>Symulator preferencji</h1>
-    <p class="muted lead">Zaznacz preferencje za pracownika tak, jak zrobiłby to w Telegramie. Działa bez tokenu bota – do testów i dla osób bez konta.</p>
+    <h1>Preferencje ręczne</h1>
+    <p class="muted lead">Zaznacz preferencje za pracownika.</p>
   </div>
 </section>
 
@@ -25,13 +25,13 @@
       {% if e.id in sent %}
         <span class="pillbtn pillbtn--sent"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>{{ e.name }}</span>
       {% else %}
-        <a class="pillbtn {% if e.id == selected %}pillbtn--active{% endif %}" href="/symulator?osoba={{ e.id }}" {% if e.id == selected %}aria-current="true"{% endif %}>{{ e.name }}</a>
+        <a class="pillbtn {% if e.id == selected %}pillbtn--active{% endif %}" href="/preferencje?osoba={{ e.id }}" {% if e.id == selected %}aria-current="true"{% endif %}>{{ e.name }}</a>
       {% endif %}
     {% endfor %}
   </nav>
 
   {% if selected %}
-  <form class="card card__pad stack" method="post" action="/symulator" data-confirm-title="Wysłać preferencje za: {{ selected_name }}?" data-confirm="Preferencje wysyła się raz – później nie da się ich zmienić." data-confirm-ok="Wyślij">
+  <form class="card card__pad stack" method="post" action="/preferencje" data-confirm-title="Wysłać preferencje za: {{ selected_name }}?" data-confirm="Preferencje wysyła się raz – później nie da się ich zmienić." data-confirm-ok="Wyślij">
     <input type="hidden" name="employee" value="{{ selected }}">
     <div class="row-between">
       <h2>{{ selected_name }} · {{ label }}</h2>
@@ -55,7 +55,7 @@
       </div>
     </div>
     <div class="field">
-      <label for="note">Uwaga dla menadżerki <span class="muted">(opcjonalnie)</span></label>
+      <label for="note">Uwaga dla menadżerki <span class="muted">(testowo)</span></label>
       <textarea id="note" name="note" rows="2" maxlength="{{ note_max }}" placeholder="np. w środę mogę dopiero od 16"></textarea>
     </div>
     <div class="row-between">

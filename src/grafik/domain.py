@@ -13,8 +13,9 @@ SHIFT_HOURS = 8
 STAFF_PER_SHIFT = 2
 DEFAULT_WEEKLY_HOURS_LIMIT = 40
 WEEKEND_HISTORY_WEEKS = 2
-NOTE_MAX_CHARS = 200  # uwaga do preferencji (bot i symulator)
-HOURLY_RATE_PLN = 32  # stawka godzinowa do statystyk miesięcznych
+NOTE_MAX_CHARS = 200  # uwaga do preferencji (bot i preferencje ręczne)
+HOURLY_RATE_PLN = 32  # domyślna stawka godzinowa nowej osoby (statystyki miesięczne)
+MAX_HOURLY_RATE_PLN = 1000
 
 
 class Shift(Enum):
@@ -67,6 +68,7 @@ class Employee:
     id: int
     name: str
     weekly_hours_limit: int = DEFAULT_WEEKLY_HOURS_LIMIT
+    hourly_rate: int = HOURLY_RATE_PLN  # zł/h, bieżąca stawka (statystyki liczą nią każdy miesiąc)
 
 
 @dataclass

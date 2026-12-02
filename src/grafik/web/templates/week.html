@@ -83,7 +83,7 @@
     {% else %}
       <h2>Gotowe do zbierania preferencji</h2>
       <p>Po kliknięciu „Rozpocznij zbieranie” bot wyśle każdemu powiązanemu pracownikowi siatkę 7 dni × 2 zmiany.
-        {% if not telegram %}W trybie demo preferencje wpiszesz w <a href="/symulator">symulatorze</a>.{% endif %}</p>
+        {% if not telegram %}W trybie demo preferencje wpiszesz w zakładce <a href="/preferencje">Preferencje ręczne</a>.{% endif %}</p>
       <p class="muted">Aktywni pracownicy: {{ ov.employees|length }} · z Telegramem: {{ linked|length }}</p>
     {% endif %}
   </section>
@@ -127,7 +127,7 @@
             {% elif e.id in linked %}
               <span class="badge">Czeka na odpowiedź</span>
             {% else %}
-              <a class="badge badge--warn" href="/symulator?osoba={{ e.id }}">Bez Telegrama – uzupełnij w symulatorze</a>
+              <a class="badge badge--warn" href="/preferencje?osoba={{ e.id }}">Bez Telegrama – uzupełnij ręcznie</a>
             {% endif %}
           </li>
         {% endfor %}
@@ -137,10 +137,10 @@
       <section class="card card__pad stack-s">
         <h2>Jak to działa</h2>
         <ol class="small muted howto">
-          <li>Każdy dostaje siatkę 7 dni × 2 zmiany.</li>
+          <li>Każdy pracowik dostaje siatkę preferencji zmian na tydzień.</li>
           <li>Zaznacza: mogę / wolę nie / nie mogę i może dodać uwagę.</li>
-          <li>Preferencje wysyła się raz – bez poprawek.</li>
-          <li>Po ostatniej odpowiedzi grafik układa się automatycznie.</li>
+          <li>Preferencje wysyła się raz, bez poprawek.</li>
+          <li>Po ostatniej odpowiedzi grafik układa się automatycznie, lub szybciej ręcznie.</li>
         </ol>
       </section>
     </aside>

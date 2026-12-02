@@ -205,3 +205,15 @@ def test_person_outside_employees_has_no_row():
     nov = monthly_stats(2026, 11, make_employees(2), [week])
     assert {r.employee.id for r in nov.rows} == {1, 2}
     assert nov.total_hours == 16  # tylko wiersze z listy employees
+
+
+def test_pay_uses_each_employees_own_rate():
+    from dataclasses import replace
+
+    a, b = make_employees(2)
+    employees = [replace(a, hourly_rate=40), b]
+    week = WeekData(DEC_WEEK, make_schedule({MON_M: [1, 2], TUE_M: [1, 2]}), {})
+    s = monthly_stats(2026, 12, employees, [week])
+    assert row(s, 1).pay == 16 * 40
+    assert row(s, 2).pay == 16 * HOURLY_RATE_PLN
+    assert s.total_pay == 16 * 40 + 16 * HOURLY_RATE_PLN

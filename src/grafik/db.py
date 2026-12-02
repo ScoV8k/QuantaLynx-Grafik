@@ -21,6 +21,7 @@ from pathlib import Path
 from grafik.domain import (
     ALL_SLOTS,
     DEFAULT_WEEKLY_HOURS_LIMIT,
+    HOURLY_RATE_PLN,
     WEEKEND_DAYS,
     WEEKEND_HISTORY_WEEKS,
     Availability,
@@ -33,13 +34,14 @@ from grafik.domain import (
     WeekStatus,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS employees (
     id                  INTEGER PRIMARY KEY,
     name                TEXT NOT NULL,
     weekly_hours_limit  INTEGER NOT NULL DEFAULT {DEFAULT_WEEKLY_HOURS_LIMIT} CHECK (weekly_hours_limit >= 0),
+    hourly_rate         INTEGER NOT NULL DEFAULT {HOURLY_RATE_PLN} CHECK (hourly_rate >= 0),
     active              INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     telegram_user_id    INTEGER UNIQUE,
     telegram_chat_id    INTEGER,
@@ -208,6 +210,10 @@ def init_db(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE weeks ADD COLUMN schedule_revision INTEGER NOT NULL DEFAULT 0")
         if "withdrawals" not in columns:  # migracja v2 -> v3
             conn.execute("ALTER TABLE weeks ADD COLUMN withdrawals INTEGER NOT NULL DEFAULT 0")
+        emp_columns = {r["name"] for r in conn.execute("PRAGMA table_info(employees)")}
+        if "hourly_rate" not in emp_columns:  # migracja v3 -> v4
+            conn.execute("ALTER TABLE employees ADD COLUMN hourly_rate INTEGER NOT NULL "
+                         f"DEFAULT {HOURLY_RATE_PLN} CHECK (hourly_rate >= 0)")
         conn.execute("DROP TRIGGER IF EXISTS weeks_published_is_final")  # zawsze aktualna wersja
         conn.execute(PUBLISHED_TRIGGER)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -249,7 +255,8 @@ def is_empty(conn: sqlite3.Connection) -> bool:
 
 
 def _employee(row: sqlite3.Row) -> Employee:
-    return Employee(id=row["id"], name=row["name"], weekly_hours_limit=row["weekly_hours_limit"])
+    return Employee(id=row["id"], name=row["name"], weekly_hours_limit=row["weekly_hours_limit"],
+                    hourly_rate=row["hourly_rate"])
 
 
 def _ensure_name_free(conn: sqlite3.Connection, name: str, except_id: int | None = None) -> None:
@@ -271,7 +278,7 @@ def add_employee(conn: sqlite3.Connection, name: str, weekly_hours_limit: int = 
 
 
 def update_employee(conn: sqlite3.Connection, employee_id: int, *, name: str | None = None,
-                    weekly_hours_limit: int | None = None) -> None:
+                    weekly_hours_limit: int | None = None, hourly_rate: int | None = None) -> None:
     if name is not None:
         _ensure_name_free(conn, name, except_id=employee_id)
     with conn:
@@ -279,6 +286,8 @@ def update_employee(conn: sqlite3.Connection, employee_id: int, *, name: str | N
             conn.execute("UPDATE employees SET name = ? WHERE id = ?", (name, employee_id))
         if weekly_hours_limit is not None:
             conn.execute("UPDATE employees SET weekly_hours_limit = ? WHERE id = ?", (weekly_hours_limit, employee_id))
+        if hourly_rate is not None:
+            conn.execute("UPDATE employees SET hourly_rate = ? WHERE id = ?", (hourly_rate, employee_id))
 
 
 def deactivate_employee(conn: sqlite3.Connection, employee_id: int) -> None:

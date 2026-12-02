@@ -19,7 +19,7 @@ from grafik import cycle, db
 from grafik.config import Settings
 from grafik.domain import (
     ALL_SLOTS,
-    HOURLY_RATE_PLN,
+    MAX_HOURLY_RATE_PLN,
     NOTE_MAX_CHARS,
     STAFF_PER_SHIFT,
     Availability,
@@ -57,7 +57,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="Grafik", docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
     app.state.settings = settings
-    # TelegramNotifier, gdy bot działa; None = tryb symulatora (bez tokenu albo bot nie wystartował)
+    # TelegramNotifier, gdy bot działa; None = tryb bez Telegrama, preferencje ręczne (bez tokenu albo bot nie wystartował)
     app.state.notifier = None
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
@@ -221,7 +221,7 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             return _back(_week_url(week), err=str(exc))
         notifier = _notifier(request)
         if notifier is None or not recipients:
-            return _back(_week_url(week), ok="Zbieranie rozpoczęte – preferencje można wpisać w symulatorze")
+            return _back(_week_url(week), ok="Zbieranie rozpoczęte – preferencje można wpisać w zakładce Preferencje ręczne")
         return _send_grids(notifier, conn, week, recipients, "Zbieranie rozpoczęte")
 
     def _send_grids(notifier, conn: sqlite3.Connection, week: db.Week, recipients: dict[int, int],
@@ -475,8 +475,6 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             return _back(_week_url(week), err=f"{info}; {_delivery(report, _names(conn))}")
         return _back(_week_url(week), ok=info)
 
-    # ---- symulator ----
-
     # ---- statystyki ----
 
     @app.get("/statystyki", response_class=HTMLResponse)
@@ -486,10 +484,33 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         return _render(request, "stats.html", nav="stats", ms=ms, rows=views.stats_rows(ms),
                        label=views.month_label(year, month),
                        prev=views.shift_month(year, month, -1), next=views.shift_month(year, month, 1),
-                       week_range=views.week_range, pln=views.pln, rate=HOURLY_RATE_PLN)
+                       week_range=views.week_range, pln=views.pln, miesiac=f"{year:04d}-{month:02d}",
+                       max_rate=MAX_HOURLY_RATE_PLN)
 
-    @app.get("/symulator", response_class=HTMLResponse)
-    def simulator(request: Request, osoba: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
+    @app.post("/statystyki/{employee_id}/stawka")
+    def employee_rate(employee_id: int, rate: str = Form(""), miesiac: str = Form(""),
+                      conn: sqlite3.Connection = Conn) -> Response:
+        """Stawkę można zmienić też osobie nieaktywnej: jej wiersz bywa w statystykach."""
+        year, month = views.parse_month(miesiac, db._today())
+        back = f"/statystyki?miesiac={year:04d}-{month:02d}"
+        if db.get_employee(conn, employee_id) is None:
+            return _back(back, err="Nie ma takiego pracownika")
+        value = _int(rate)
+        if value is None or not 0 <= value <= MAX_HOURLY_RATE_PLN:
+            return _back(back, err=f"Stawka musi być liczbą całkowitą 0–{MAX_HOURLY_RATE_PLN} zł/h")
+        db.update_employee(conn, employee_id, hourly_rate=value)
+        return _back(back, ok="Zapisano stawkę")
+
+    # ---- preferencje ręczne (bez Telegrama) ----
+
+    @app.get("/symulator")
+    def old_simulator_url(request: Request) -> Response:
+        """Dawny adres zakładki – stare zakładki w przeglądarce nadal działają."""
+        query = f"?{request.url.query}" if request.url.query else ""
+        return RedirectResponse(f"/preferencje{query}", status_code=308)
+
+    @app.get("/preferencje", response_class=HTMLResponse)
+    def manual_prefs(request: Request, osoba: str | None = None, conn: sqlite3.Connection = Conn) -> Response:
         week = cycle.working_week(conn)
         employees = db.list_employees(conn)
         prefs = db.load_preferences(conn, week.id)
@@ -497,7 +518,7 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         wanted = _int(osoba)
         selected = wanted if wanted in open_ids else (open_ids[0] if open_ids else None)
         return _render(
-            request, "simulator.html", nav="sim", week=week, label=views.week_label(week.week_start),
+            request, "manual_prefs.html", nav="prefs", week=week, label=views.week_label(week.week_start),
             days=views.day_headers(week.week_start), employees=employees, sent=set(prefs), selected=selected,
             selected_name=next((e.name for e in employees if e.id == selected), None),
             collecting=week.status is WeekStatus.COLLECTING,
@@ -505,13 +526,13 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             prefs=[("CAN", "mogę"), ("PREFER_NOT", "wolę nie"), ("CANNOT", "nie mogę")], note_max=NOTE_MAX_CHARS,
         )
 
-    @app.post("/symulator")
-    async def simulator_submit(request: Request, conn: sqlite3.Connection = Conn) -> Response:
+    @app.post("/preferencje")
+    async def manual_prefs_submit(request: Request, conn: sqlite3.Connection = Conn) -> Response:
         form = await request.form()
         week = await run_in_threadpool(cycle.working_week, conn)
         employee_id = _int(form.get("employee"))
         if employee_id is None:
-            return _back("/symulator", err="Wybierz pracownika")
+            return _back("/preferencje", err="Wybierz pracownika")
         grid = {}
         for slot in ALL_SLOTS:
             value = str(form.get(f"c_{slot.day}_{slot.shift.name}", "CAN"))
@@ -521,12 +542,12 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
             # w puli wątków: ostatnia odpowiedź uruchamia solver, który nie może blokować serwera
             out = await run_in_threadpool(cycle.submit_preferences, conn, week.id, prefs, request.app.state.settings)
         except cycle.CycleError as exc:
-            return _back(f"/symulator?osoba={employee_id}", err=str(exc))
+            return _back(f"/preferencje?osoba={employee_id}", err=str(exc))
         if out.auto_generate is not None:
             if out.auto_generate.generated:
                 return _back(_week_url(week), ok="Wszyscy odpowiedzieli – grafik ułożył się automatycznie")
             return _back(_week_url(week), err=f"Wszyscy odpowiedzieli, ale: {out.auto_generate.message}")
-        return _back("/symulator", ok="Preferencje zapisane")
+        return _back("/preferencje", ok="Preferencje zapisane")
 
     # ---- pracownicy ----
 
@@ -552,12 +573,13 @@ def _routes(app: FastAPI) -> None:  # noqa: C901 - lista tras czyta się najlepi
         return _back("/pracownicy", ok=f"Dodano: {name}")
 
     @app.post("/pracownicy/{employee_id}/limit")
-    def employee_limit(employee_id: int, limit: int = Form(...), conn: sqlite3.Connection = Conn) -> Response:
+    def employee_limit(employee_id: int, limit: str = Form(""), conn: sqlite3.Connection = Conn) -> Response:
         if not db.is_active(conn, employee_id):
             return _back("/pracownicy", err="Nie ma takiego aktywnego pracownika")
-        if not 0 <= limit <= 168:
+        value = _int(limit)
+        if value is None or not 0 <= value <= 168:
             return _back("/pracownicy", err="Limit godzin musi mieścić się w 0–168")
-        db.update_employee(conn, employee_id, weekly_hours_limit=limit)
+        db.update_employee(conn, employee_id, weekly_hours_limit=value)
         return _back("/pracownicy", ok="Zapisano limit")
 
     @app.post("/pracownicy/{employee_id}/odlacz-telegram")

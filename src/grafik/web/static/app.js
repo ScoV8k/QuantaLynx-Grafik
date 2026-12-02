@@ -1,5 +1,5 @@
 // Drobne zachowania panelu. Delegacja zdarzeń, więc działa też dla fragmentów wstawionych przez HTMX.
-// Bez JS panel nadal zapisuje poprawne dane: symulator ma zwykłe listy wyboru, a okna HTMX po prostu się nie otwierają.
+// Bez JS panel nadal zapisuje poprawne dane: preferencje ręczne mają zwykłe listy wyboru, a okna HTMX po prostu się nie otwierają.
 (function () {
   "use strict";
 
@@ -14,7 +14,7 @@
     opener = null;
   }
 
-  // Symulator: lista wyboru -> przycisk przełączany kliknięciem (mogę -> wolę nie -> nie mogę).
+  // Preferencje ręczne: lista wyboru -> przycisk przełączany kliknięciem (mogę -> wolę nie -> nie mogę).
   function enhancePrefs(root) {
     root.querySelectorAll("select[data-pref-select]").forEach(function (select) {
       if (select.hidden) return;

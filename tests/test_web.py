@@ -17,8 +17,9 @@ from conftest import TODAY, link_telegram
 from grafik import db
 from grafik.bot import NotifyTimeout, Report
 from grafik.config import Settings
-from grafik.domain import WeekStatus, upcoming_week_start
+from grafik.domain import HOURLY_RATE_PLN, WeekStatus, upcoming_week_start
 from grafik.seed import seed_demo
+from grafik.web import views
 from grafik.web.app import create_app
 
 PLANNED = upcoming_week_start(TODAY)
@@ -63,7 +64,7 @@ def generated(demo, db_path):
 # --- puste i podstawowe strony ---------------------------------------------------
 
 
-@pytest.mark.parametrize("url", ["/tydzien", "/symulator", "/pracownicy"])
+@pytest.mark.parametrize("url", ["/tydzien", "/preferencje", "/pracownicy"])
 def test_pages_render_on_empty_database(client, url):
     r = client.get(url)
     assert r.status_code == 200
@@ -92,13 +93,13 @@ def test_invalid_week_date_falls_back_to_planned_week(client):
 # --- pełny cykl przez HTTP ----------------------------------------------------------
 
 
-def test_full_cycle_through_simulator(demo, db_path):
+def test_full_cycle_through_manual_prefs(demo, db_path):
     client, week_id, ids = demo
     r = client.post(f"/tydzien/{week_id}/start")
-    assert ("ok", "Zbieranie rozpoczęte – preferencje można wpisać w symulatorze") in toasts(r.text)
+    assert ("ok", "Zbieranie rozpoczęte – preferencje można wpisać w zakładce Preferencje ręczne") in toasts(r.text)
 
     for emp_id in ids:
-        r = client.post("/symulator", data={"employee": str(emp_id), "c_0_MORNING": "CANNOT", "note": "test"})
+        r = client.post("/preferencje", data={"employee": str(emp_id), "c_0_MORNING": "CANNOT", "note": "test"})
     assert any("grafik ułożył się automatycznie" in t for _, t in toasts(r.text))
     assert status(db_path, week_id) is WeekStatus.GENERATED
 
@@ -107,18 +108,18 @@ def test_full_cycle_through_simulator(demo, db_path):
     assert "Roześlij grafik" in week_html
 
 
-def test_simulator_rejects_second_submission(demo):
+def test_manual_prefs_rejects_second_submission(demo):
     client, week_id, ids = demo
     client.post(f"/tydzien/{week_id}/start")
-    client.post("/symulator", data={"employee": str(ids[0])})
-    r = client.post("/symulator", data={"employee": str(ids[0])})
+    client.post("/preferencje", data={"employee": str(ids[0])})
+    r = client.post("/preferencje", data={"employee": str(ids[0])})
     assert ("err", "Preferencje na ten tydzień zostały już wysłane") in toasts(r.text)
 
 
-def test_simulator_ignores_unknown_cell_values(demo):
+def test_manual_prefs_ignores_unknown_cell_values(demo):
     client, week_id, ids = demo
     client.post(f"/tydzien/{week_id}/start")
-    r = client.post("/symulator", data={"employee": str(ids[0]), "c_0_MORNING": "HACK"})
+    r = client.post("/preferencje", data={"employee": str(ids[0]), "c_0_MORNING": "HACK"})
     assert ("ok", "Preferencje zapisane") in toasts(r.text)
 
 
@@ -145,7 +146,7 @@ def test_edit_save_redirects_via_htmx_and_shows_gap(demo, db_path):
 def test_publish_with_violation_requires_acknowledgement(demo, db_path):
     client, week_id, ids = demo
     client.post(f"/tydzien/{week_id}/start")
-    client.post("/symulator", data={"employee": str(ids[0]), "c_0_MORNING": "CANNOT"})
+    client.post("/preferencje", data={"employee": str(ids[0]), "c_0_MORNING": "CANNOT"})
     client.post(f"/tydzien/{week_id}/zamknij")
     client.post(f"/tydzien/{week_id}/zmiana/0/morning", data={"employee": [str(ids[0]), str(ids[1])]}, headers=HX)
 
@@ -301,17 +302,17 @@ def test_republish_without_changes_shows_error(demo, db_path):
     assert "err=" in r.headers["HX-Redirect"]
 
 
-def test_simulator_outside_collecting(demo):
+def test_manual_prefs_outside_collecting(demo):
     client, _, ids = demo
-    assert "Zbieranie preferencji nie trwa" in client.get("/symulator").text
-    r = client.post("/symulator", data={"employee": str(ids[0])})
+    assert "Zbieranie preferencji nie trwa" in client.get("/preferencje").text
+    r = client.post("/preferencje", data={"employee": str(ids[0])})
     assert toasts(r.text)[0][0] == "err"
 
 
-def test_simulator_renders_selects_that_work_without_js(demo):
+def test_manual_prefs_renders_selects_that_work_without_js(demo):
     client, week_id, ids = demo
     client.post(f"/tydzien/{week_id}/start")
-    html = client.get("/symulator?osoba=abc").text
+    html = client.get("/preferencje?osoba=abc").text
     assert html.count("data-pref-select") == 14
     assert '<option value="CANNOT">' in html
 
@@ -367,7 +368,7 @@ def test_plan_next_week_button_after_publish(demo, db_path):
     conn.close()
     client.post(f"/tydzien/{new_week.id}/start")
     for emp_id in ids:
-        r = client.post("/symulator", data={"employee": str(emp_id)})
+        r = client.post("/preferencje", data={"employee": str(emp_id)})
     assert status(db_path, new_week.id) is WeekStatus.GENERATED
 
 
@@ -586,7 +587,7 @@ def test_remind_sends_only_to_linked_without_answer(demo, db_path):
     client, week_id, ids = demo
     _link(db_path, {ids[0]: 2001, ids[1]: 2002})
     client.post(f"/tydzien/{week_id}/start")
-    client.post("/symulator", data={"employee": str(ids[0])})
+    client.post("/preferencje", data={"employee": str(ids[0])})
     fake = FakeNotifier()
     client.app.state.notifier = fake
     r = client.post(f"/tydzien/{week_id}/przypomnij")
@@ -599,7 +600,7 @@ def test_remind_when_all_linked_answered(demo, db_path):
     client, week_id, ids = demo
     _link(db_path, {ids[0]: 2001})
     client.post(f"/tydzien/{week_id}/start")
-    client.post("/symulator", data={"employee": str(ids[0])})
+    client.post("/preferencje", data={"employee": str(ids[0])})
     fake = FakeNotifier()
     client.app.state.notifier = fake
     kind, text = _toasts(client.post(f"/tydzien/{week_id}/przypomnij"))[0]
@@ -972,10 +973,10 @@ def test_clear_generated_week_without_notification(demo, db_path):
     assert _db_state(db_path, week_id)[:2] == (WeekStatus.COLLECTING, 0)
 
 
-def test_clear_keeps_answers_from_simulator(demo, db_path):
+def test_clear_keeps_answers_from_manual_prefs(demo, db_path):
     client, week_id, ids = demo
     client.post(f"/tydzien/{week_id}/start")
-    client.post("/symulator", data={"employee": str(ids[0]), "c_0_MORNING": "CANNOT"})
+    client.post("/preferencje", data={"employee": str(ids[0]), "c_0_MORNING": "CANNOT"})
     client.post(f"/tydzien/{week_id}/zamknij")
     client.post(f"/tydzien/{week_id}/wyczysc")
     assert _db_state(db_path, week_id) == (WeekStatus.COLLECTING, 0, 1)
@@ -1096,10 +1097,10 @@ def test_clear_button_hidden_for_current_week(demo):
     assert "/wyczysc" not in _week_html(client, TODAY)
 
 
-def test_simulator_works_again_after_clear(demo, db_path):
+def test_manual_prefs_works_again_after_clear(demo, db_path):
     client, week_id, ids = generated(demo, db_path)
     client.post(f"/tydzien/{week_id}/wyczysc")
-    r = client.post("/symulator", data={"employee": str(ids[0])})
+    r = client.post("/preferencje", data={"employee": str(ids[0])})
     assert ("ok", "Preferencje zapisane") in toasts(r.text)
 
 
@@ -1352,7 +1353,6 @@ def test_stats_page_with_out_of_range_year_falls_back_to_current(demo, value):
 def test_stats_rows_sorted_by_hours_then_name():
     from grafik import stats
     from grafik.domain import Employee
-    from grafik.web import views
 
     rows = [stats.EmployeeMonth(Employee(i, n), shifts=s) for i, n, s in
             [(1, "Zofia Testowa", 2), (2, "Adam Próbny", 2), (3, "Bogdan Wzorcowy", 5)]]
@@ -1417,7 +1417,6 @@ def test_stats_table_shows_pay_formatted_with_pln(demo):
 
 
 def test_pln_formats_thousands_with_nonbreaking_space():
-    from grafik.web import views
 
     assert views.pln(1280) == "1 280 zł"
     assert views.pln(0) == "0 zł"
@@ -1425,7 +1424,6 @@ def test_pln_formats_thousands_with_nonbreaking_space():
 
 def test_stats_page_pay_matches_month_overview(demo, db_path):
     from grafik import cycle
-    from grafik.web import views
 
     client, _, _ = demo
     conn = db.connect(db_path)
@@ -1454,3 +1452,88 @@ def test_css_defines_split_selector_exactly_once():
 
     css = (Path(grafik.web.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
     assert len(re.findall(r"(?:^|[\s,}])\.split\s*[{,]", css)) == 1
+
+
+# --- stawka w statystykach ---------------------------------------------------------------
+
+
+def test_stats_page_has_rate_input_per_employee(demo):
+    client, _, ids = demo
+    html = client.get("/statystyki?miesiac=2026-11").text
+    assert f'action="/statystyki/{ids[0]}/stawka"' in html
+    assert 'name="rate"' in html
+
+
+def test_stats_rate_update_changes_pay_and_keeps_month(demo, db_path):
+    client, _, ids = demo
+    r = client.post(f"/statystyki/{ids[0]}/stawka", data={"rate": "45", "miesiac": "2026-10"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"].startswith("/statystyki?miesiac=2026-10&ok=")
+    conn = db.connect(db_path)
+    try:
+        assert db.get_employee(conn, ids[0]).hourly_rate == 45
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("rate", ["-1", "1001", "abc", "32.5", ""])
+def test_stats_rate_out_of_range_rejected(demo, db_path, rate):
+    client, _, ids = demo
+    r = client.post(f"/statystyki/{ids[0]}/stawka", data={"rate": rate, "miesiac": "2026-11"})
+    assert any(kind == "err" for kind, _ in toasts(r.text))
+    conn = db.connect(db_path)
+    try:
+        assert db.get_employee(conn, ids[0]).hourly_rate == HOURLY_RATE_PLN
+    finally:
+        conn.close()
+
+
+def test_stats_rate_for_unknown_employee(demo):
+    client, _, _ = demo
+    r = client.post("/statystyki/9999/stawka", data={"rate": "40"})
+    assert ("err", "Nie ma takiego pracownika") in toasts(r.text)
+
+
+def test_navigation_has_manual_prefs_link(client):
+    html = client.get("/tydzien").text
+    assert '<a href="/preferencje"' in html and ">Preferencje ręczne</a>" in html
+    assert "Symulator" not in html
+
+
+def test_stats_page_shows_pay_with_new_rate(demo, db_path):
+    from grafik import cycle
+
+    client, _, _ = demo
+    conn = db.connect(db_path)
+    try:
+        worker = next(r for r in cycle.month_overview(conn, 2026, 11).rows if r.hours > 0)
+    finally:
+        conn.close()
+    client.post(f"/statystyki/{worker.employee.id}/stawka", data={"rate": "45", "miesiac": "2026-11"})
+    tbody = client.get("/statystyki?miesiac=2026-11").text.split("<tbody>")[1].split("</tbody>")[0]
+    row = next(c for c in tbody.split("<tr>") if html_lib.escape(worker.employee.name) in c)
+    assert views.pln(worker.hours * 45) in row
+    assert 'value="45"' in row
+
+
+def test_stats_rate_can_be_changed_for_inactive_employee(demo, db_path):
+    client, _, ids = demo
+    conn = db.connect(db_path)
+    db.deactivate_employee(conn, ids[0])
+    conn.close()
+    r = client.post(f"/statystyki/{ids[0]}/stawka", data={"rate": "40"})
+    assert ("ok", "Zapisano stawkę") in toasts(r.text)
+
+
+def test_employee_limit_non_numeric_shows_error_toast(demo):
+    client, _, ids = demo
+    r = client.post(f"/pracownicy/{ids[0]}/limit", data={"limit": "abc"})
+    assert r.status_code == 200
+    assert ("err", "Limit godzin musi mieścić się w 0–168") in toasts(r.text)
+
+
+def test_old_simulator_url_redirects_to_manual_prefs(client):
+    r = client.get("/symulator?osoba=3", follow_redirects=False)
+    assert r.status_code == 308
+    assert r.headers["location"] == "/preferencje?osoba=3"

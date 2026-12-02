@@ -72,25 +72,25 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
   - `publish` (GENERATED lub PUBLISHED z `needs_resend`; przy naruszeniach blokujących wymaga potwierdzenia; zwraca odbiorców i wersję).
 - Generowanie: blokada, gdy poprzedni tydzień istnieje, nie jest PUBLISHED i jeszcze trwa (nie minął). Miniony nieopublikowany tydzień jest zablokowany na stałe (nie da się go już opublikować), liczy się jak pusty (brak historii) i NIE blokuje kolejnego tygodnia; solver poza transakcją; `usable=False` → nic nie zapisujemy, tydzień zostaje w COLLECTING; zapis grafiku + zmiana statusu atomowo i tylko jeśli stan się nie zmienił (dwie jednoczesne ostatnie odpowiedzi nie generują dwa razy).
 - Brak ponownego otwierania zbierania (spóźnione osoby = ręczna poprawka).
-- Po rozesłaniu grafiku można od razu zaplanować kolejny tydzień (`plan_next_week`); panel i symulator pracują na najbliższym nierozesłanym tygodniu (`working_week`).
+- Po rozesłaniu grafiku można od razu zaplanować kolejny tydzień (`plan_next_week`); panel i preferencje ręczne pracują na najbliższym nierozesłanym tygodniu (`working_week`).
 - `week_overview`: status, wersja, kto odpowiedział, uwagi, grafik, naruszenia, godziny i weekendy, dostępne akcje.
 - `config.py`: `Settings` z `.env` (`DATABASE_PATH`, `SOLVER_TIME_LIMIT_S`, `TELEGRAM_BOT_TOKEN`).
 - **Testy:** tabela przejść, preferencje, auto-generowanie (także podwójne), poprzedni tydzień, solver bez rozwiązania, edycja i publikacja z potwierdzeniem, scenariusz end-to-end przez dwa tygodnie.
 
 **Gotowe, gdy:** cały cykl przechodzi w teście bez UI.
 
-## Etap 4: Panel menadżerki + symulator (~2 h), kamień milowy MVP
+## Etap 4: Panel menadżerki + preferencje ręczne (~2 h), kamień milowy MVP
 **Pliki:** `web/app.py`, `web/templates/*`, `web/static/` (`app.css`, `app.js`, HTMX)
 - Strony:
   - **Pracownicy:** lista, limit godzin, status powiązania z Telegramem, przycisk „Potwierdź powiązanie”.
   - **Tydzień:** status cyklu, kto odpowiedział, przyciski „Rozpocznij zbieranie” i „Zamknij zbieranie i generuj grafik”.
-  - **Symulator:** siatka 7×2 za każdego pracownika, działa bez Telegrama.
+  - **Preferencje ręczne** (dawniej „symulator”): siatka 7×2 za każdego pracownika, działa bez Telegrama.
   - **Grafik:** tabela z nazwiskami po lewej i dniami u góry, kolory według preferencji, puste zmiany z powodem, znacznik „brak odpowiedzi”, edycja komórki przez HTMX z ostrzeżeniami, sumy godzin, przycisk „Roześlij grafik”.
   - Przed publikacją panel wyraźnie wylicza wszystkie niedoobsadzone zmiany (także te z powodem „ręczna zmiana menadżerki”), żeby przypadkowe usunięcie osoby nie przeszło niezauważone. Edycja Nd 15-23 pokazuje też ostrzeżenia z następnego tygodnia.
 - `main.py`: `uv run grafik` uruchamia uvicorn i bota w tle, jeśli jest token.
 - **Testy:** smoke testy przez `TestClient` (strony się renderują, pełny cykl przez HTTP).
 
-**Gotowe, gdy:** przechodzę cały tydzień w przeglądarce w trybie symulatora.
+**Gotowe, gdy:** przechodzę cały tydzień w przeglądarce bez Telegrama (preferencje ręczne).
 
 ## Etap 5: Obrazek grafiku (~0,5 h)
 **Pliki:** `render.py`, `assets/fonts/` (Inter TTF + OFL), `tests/test_render.py`
@@ -112,7 +112,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 - Funkcje cyklu są synchroniczne (solver do `SOLVER_TIME_LIMIT_S`): bot woła je przez `asyncio.to_thread`, każde wywołanie z własnym połączeniem do bazy.
 - **Testy:** budowanie klawiatury i parsowanie `callback_data` jako czyste funkcje. Bez prawdziwego API.
 - **Ustalenia (etap 6):**
-  - bot startuje w `lifespan` FastAPI (ta sama pętla, polling); zły token lub brak sieci = ostrzeżenie i tryb symulatora;
+  - bot startuje w `lifespan` FastAPI (ta sama pętla, polling); zły token lub brak sieci = ostrzeżenie i tryb bez Telegrama (preferencje ręczne);
   - siatka z „pędzlem” (wiersz mogę / wolę nie / nie mogę, klik w zmianę lub dzień, ponowny klik = ✅); stan w `callback_data` (pędzel + 14 cyfr); uwaga do 200 znaków w tabeli `note_drafts` (przetrwa restart). Mini App Telegrama odrzucona: wymaga publicznego HTTPS;
   - panel woła bota przez `TelegramNotifier`, który zwraca raport wysyłki (komu nie dotarło i dlaczego);
   - osoby bez Telegrama: lista „przekaż osobiście” po rozesłaniu;
@@ -126,7 +126,7 @@ uv, zależności, struktura, CLAUDE.md, subagenci.
 ## Etap 6b: Statystyki miesięczne i wygoda edycji (dodane 30.11)
 **Pliki:** `stats.py`, `cycle.month_overview`, `db.published_weeks_between`, `web/templates/stats.html`, `tests/test_stats.py`
 - Zakładka „Statystyki” (`/statystyki?miesiac=RRRR-MM`): tylko rozesłane tygodnie (stan końcowy); aktywni zawsze, nieaktywni tylko z godzinami w danym miesiącu (wynagrodzenie się należy); zmiana należy do miesiąca według daty dnia (tydzień na przełomie dzieli się).
-- Pracownik: godziny w miesiącu (bez limitu górnego), wynagrodzenie przy stawce 32 zł/h (`HOURLY_RATE_PLN`), odpowiedzi na preferencje (tygodnie z odpowiedzią / tygodnie z grafikiem), zgłoszone „wolę nie” i „nie mogę” w dniach miesiąca. Zespół: suma godzin i wynagrodzeń. Bez eksportu CSV.
+- Pracownik: godziny w miesiącu (bez limitu górnego), wynagrodzenie według stawki pracownika (`Employee.hourly_rate`, domyślnie `HOURLY_RATE_PLN` = 32 zł/h, edycja w tabeli statystyk), odpowiedzi na preferencje (tygodnie z odpowiedzią / tygodnie z grafikiem), zgłoszone „wolę nie” i „nie mogę” w dniach miesiąca. Zespół: suma godzin i wynagrodzeń. Bez eksportu CSV.
 - Grafik tygodnia: wypełniony limit (np. 40/40 h) = czerwony pasek w kolumnie godzin; tylko panel, nie obrazek.
 - Klik w pustą komórkę grafiku otwiera edycję dnia (okno zmiany z przełącznikiem 7–15 / 15–23, najpierw niepełna zmiana, klikniętą osobę wyróżniono).
 

@@ -5,7 +5,7 @@ GENERATED --regenerate (z potwierdzeniem)--> GENERATED
 GENERATED --publish--> PUBLISHED --edit_slot--> PUBLISHED + needs_resend --publish--> PUBLISHED (wersja + 1)
 
 Cykl nie wysyła wiadomości. Zwraca, komu wysłać (employee_id -> chat_id); wysyła panel albo bot.
-Panel, bot i symulator wołają tylko te funkcje.
+Panel, bot i preferencje ręczne wołają tylko te funkcje.
 """
 
 from __future__ import annotations

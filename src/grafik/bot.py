@@ -584,7 +584,7 @@ class BotRunner:
 
 async def start_bot(settings: Settings) -> BotRunner | None:
     """Startuje bota w bieżącej pętli. Przy błędnym tokenie lub braku sieci zwraca None:
-    panel działa dalej w trybie symulatora."""
+    panel działa dalej bez Telegrama (preferencje ręczne)."""
     application = None
     try:
         application = build_application(settings)
@@ -594,7 +594,7 @@ async def start_bot(settings: Settings) -> BotRunner | None:
         await application.updater.start_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
     except Exception as exc:  # noqa: BLE001 - bot jest opcjonalny, panel ma działać mimo to
         print(f"UWAGA: bot Telegram nie wystartował ({type(exc).__name__}: {exc}). "
-              "Panel działa w trybie symulatora.")
+              "Panel działa bez Telegrama (preferencje ręczne).")
         if application is not None:
             await BotRunner(application, None).stop()
         return None

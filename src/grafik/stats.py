@@ -14,7 +14,6 @@ from datetime import date, timedelta
 from grafik.domain import (
     ALL_SLOTS,
     DAYS_IN_WEEK,
-    HOURLY_RATE_PLN,
     SHIFT_HOURS,
     Availability,
     Employee,
@@ -45,7 +44,7 @@ class EmployeeMonth:
 
     @property
     def pay(self) -> int:
-        return self.hours * HOURLY_RATE_PLN
+        return self.hours * self.employee.hourly_rate
 
 
 @dataclass

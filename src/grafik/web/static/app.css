@@ -270,7 +270,7 @@ button.cov__slot:hover { border-color: var(--line); background: var(--surface); 
 .addrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0; }
 .addrow input[type="text"] { flex: 1 1 260px; }
 
-/* symulator */
+/* preferencje ręczne */
 .pills { display: flex; flex-wrap: wrap; gap: 8px; }
 .pillbtn { height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid #D9D8D2; background: var(--surface); color: var(--ink); font-weight: 500; font-size: 13px; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
 .pillbtn:hover { color: var(--ink); background: var(--surface-2); }
