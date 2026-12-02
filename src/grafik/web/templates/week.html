@@ -82,7 +82,7 @@
       <p>Nie był rozesłany, więc nie liczy się do historii.</p>
     {% else %}
       <h2>Gotowe do zbierania preferencji</h2>
-      <p>Po kliknięciu „Rozpocznij zbieranie” bot wyśle każdemu powiązanemu pracownikowi siatkę 7 dni × 2 zmiany.
+      <p>Po kliknięciu „Rozpocznij zbieranie” bot wyśle każdemu powiązanemu pracownikowi siatkę z preferencjami zmian.
         {% if not telegram %}W trybie demo preferencje wpiszesz w zakładce <a href="/preferencje">Preferencje ręczne</a>.{% endif %}</p>
       <p class="muted">Aktywni pracownicy: {{ ov.employees|length }} · z Telegramem: {{ linked|length }}</p>
     {% endif %}

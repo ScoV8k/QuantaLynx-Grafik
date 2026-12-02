@@ -1,5 +1,9 @@
 # Grafik zmian dla restauracji
+
 ![alt text](<docs/images/demo img.png>)
+
+**Prezentacja wideo:** [youtube.com/watch?v=…](https://youtu.be/_VUyhcI7Hdo)
+
 # 1. Dla kogo i jak było wcześniej
 
 ## Identyfikacja problemu
