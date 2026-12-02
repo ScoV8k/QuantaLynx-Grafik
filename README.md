@@ -46,11 +46,11 @@ Gdy terminal wyświetli adres panelu, aplikacja powinna być dostępna z poziomu
 
 Aplikacja domyślnie zapisuje dane w pliku `data/grafik.db`. Dane są zachowywane po zamknięciu aplikacji.
 
-Uruchomienie aplikacji w trybie demo wczyta i zapisze przykładowe dane do pliku, co poskutkuje wyswietleniam ich również w wersji oryginalnej. W celu wyczyszczenia danych trzeba usunąć plik `data/grafik.db`.
+Uruchomienie aplikacji w trybie demo wczyta i zapisze przykładowe dane do pliku, co poskutkuje wyświetleniem ich również w wersji oryginalnej. W celu wyczyszczenia danych trzeba usunąć plik `data/grafik.db`.
 
 ### Telegram
 
-Aplikacja korzysta z tokenu Telegrama. Do jej demonstracji nie jest on potrzebny. Aplikację można uruchomić w trybie symulatora, w którym można samodzielnie zaznaczyć preferencje pracowników (co normalnie wykonuje się przez Telegram).
+Aplikacja korzysta z tokenu Telegrama. Do jej demonstracji nie jest on potrzebny. W aplikacji można korzystać z panelu „Preferencje ręczne”, w którym można samodzielnie zaznaczyć preferencje pracowników (co normalnie wykonuje się przez Telegram).
 
 W ramach testów, do czego zachęcam, można stworzyć swojego bota na Telegramie:
 
@@ -98,23 +98,23 @@ Szczegółowy opis każdego kroku ze zrzutami ekranu: [dokumentacja.md → Jak d
 
 ### Decyzje funkcjonalne 
 
-- Telegram zamiast osobnych kont pracowników. Konta wymagałyby pamiętania haseł i regularnego wchodzenia na stronę. Telegram jest już używannym komunikatorem przez pracowników, więc zdecydowałem się na użycie bota w celu zbierania preferencji i rozsyłania grafiku.
+- Telegram zamiast osobnych kont pracowników. Konta wymagałyby pamiętania haseł i regularnego wchodzenia na stronę. Telegram jest już używanym komunikatorem przez pracowników, więc zdecydowałem się na użycie bota w celu zbierania preferencji i rozsyłania grafiku.
 
-- Rozważałem mały model LLM wyciągający preferencje z wiadomosci z pracownikami. Takie rozwiązanie byłoby dobre w przypadku grupy Telegram na której każdy pisze o swoich preferencjach. Jako że kanał komuinakcj to każdy czat osobno (w sumie 8), uprosciłem to botem i przyciskami które będą szybsze i łatwiejsze w implenetacji.
+- Rozważałem mały model LLM wyciągający preferencje z wiadomości z pracownikami. Takie rozwiązanie byłoby dobre w przypadku grupy Telegram na której każdy pisze o swoich preferencjach. Jako że kanał komunikacji to każdy czat osobno (w sumie 8), uprościłem to botem i przyciskami które będą szybsze i łatwiejsze w implementacji.
 
-- Aplikacja musi dać się pokazać bez klucza, a także musi być odporna na przypadek gdzie ktos z jakiegos powodu zrezygnuje z telegrama, a więc istnieje panel "Preferencje ręczne", który można potraktować jako symulator do aplikacji bez powiązanego Telegrama lub można go wykorzystać do wprowadzania ręcznych preferencji w przypadku braku Telegrama przez pracownika.
+- Aplikacja musi dać się pokazać bez klucza, a także musi być odporna na przypadek gdzie ktoś z jakiegoś powodu zrezygnuje z Telegrama, a więc istnieje panel "Preferencje ręczne", który pozwala korzystać z aplikacji bez powiązanego Telegrama lub można go wykorzystać do wprowadzania ręcznych preferencji w przypadku braku Telegrama przez pracownika.
 
-- Grafik jako obrazek PNG wysyłano bezpoednio do pracownika z podswietleniem jego tabelii. Najwygodniejsza forma, która już jest używana przez menadżerkę.
+- Grafik jako obrazek PNG wysyłany bezpośrednio do pracownika z podświetleniem jego tabeli. Najwygodniejsza forma, która już jest używana przez menadżerkę.
 
 ### Decyzje techniczne
 
  - Zastosowanie solvera do układania grafiku. Pozwala modelować ograniczenia, których trzeba przestrzegać - jest to najszybsze matematyczne rozwiązanie, bez używania cięższego AI.
 
- - Zastosowanie bazy danych SQLite. Baza danych jest potrzebna do przetrzymywania poprzednich grafików i aktualnych pracowników. Nie będzie to rozbudowana baza dlatego nie potrzeba rozwiązania chmurowego i SQLite wydaje się wystarczającyh na potrzeby projektu.
+ - Zastosowanie bazy danych SQLite. Baza danych jest potrzebna do przetrzymywania poprzednich grafików i aktualnych pracowników. Nie będzie to rozbudowana baza dlatego nie potrzeba rozwiązania chmurowego i SQLite wydaje się wystarczające na potrzeby projektu.
 
-- Jinja i HTMX do Frontendu. Zastosowałbym Node.js z React, ale zmniejszy to stack technologiczny do samego pythona, bez dużej ilości JS.
+- Jinja i HTMX do Frontendu. Zastosowałbym Node.js z React, ale zmniejszy to stack technologiczny do samego Pythona, bez dużej ilości JS.
 
-Mniejsze decyzje w funkcjonalnosciach w dokumentacji: [dokumentacja.md → Wymagania](dokumentacja.md#wymagania).
+Mniejsze decyzje w funkcjonalnościach w dokumentacji: [dokumentacja.md → Wymagania](dokumentacja.md#wymagania).
 
 
 # 4. Gdzie agent się pomylił
@@ -129,15 +129,15 @@ Głównie sam musiałem ingerować w nielicznych przypadkach:
 
 # 5. Czego nie zrobiono i co dalej
 
-Zrealizowane zostały wszystkie wczesniejsze założenia i funcjonalnosci.
+Zrealizowane zostały wszystkie wcześniejsze założenia i funkcjonalności.
 
 ### Co dalej?
 
-Możnaby było rozwijać aplikacje o konkretne funkcjonalnosci:
-1. Dodałbym bardziej elastyczne mozliwosci grafiku. Np. Ktos musi wychodzic godzine wczesniej i bedzie pracowal do 22. Taka elastycznosc wymagalaby dodawania nowych reguł i rozbudowania solvera
-2. Wdrożyłbym rozwiązanie na chmurę - tak naprawdę rozwiązanie wymaga tego jesli przez caly czas ma byc mozliwosc zbierania preferencji przez pracownikow (a oni moga to robic w dowolnym momencie)
-3. Dodac wymiane zmian bezposrednio miedzy pracownikami.
-4. Ewentualny model LLM do czytania preferencji z wiadomosci tekstowych (w tej wersji aplikacji nie jest to do konca potrzebne) - ale do rozwazenia
+Można by było rozwijać aplikację o konkretne funkcjonalności:
+1. Dodałbym bardziej elastyczne możliwości grafiku. Np. ktoś musi wychodzić godzinę wcześniej i będzie pracował do 22. Taka elastyczność wymagałaby dodawania nowych reguł i rozbudowania solvera
+2. Wdrożyłbym rozwiązanie na chmurę - tak naprawdę rozwiązanie wymaga tego, jeśli przez cały czas ma być możliwość zbierania preferencji przez pracowników (a oni mogą to robić w dowolnym momencie)
+3. Dodać wymianę zmian bezpośrednio między pracownikami.
+4. Ewentualny model LLM do czytania preferencji z wiadomości tekstowych (w tej wersji aplikacji nie jest to do końca potrzebne) - ale do rozważenia
 
 ---
 
