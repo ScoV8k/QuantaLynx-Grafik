@@ -147,7 +147,8 @@ Możnaby było rozwijać aplikacje o konkretne funkcjonalnosci:
 
 Szczegółowy opis: [dokumentacja.md → Testy](dokumentacja.md#testy).
 
+# Pliki sesji
+
+Wszystkie pliki sesji z agentem znajdują się w folderze `sessions` projektu.
+
 --------------
-
-
-w  na podstawie preferencji i zasad tworzenia grafiku takich jak: równe godzinowe obłożenie pracowników, nie dawanie zmian po sobie tym samym osobom itp. Największym problemem jest samo ułożenie grafiku uwzględniającego preferencje, a dodatkowo powtarzalną czasochłonną czynnoscia jest otworzenie czatu z kazdym pracownikiem zebranie i uwzglednienie preferencji.

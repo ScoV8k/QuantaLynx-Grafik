@@ -153,7 +153,7 @@
     <div class="notice notice--warn">Grafik zmieniono po rozesłaniu. Pracownicy mają jeszcze starą wersję – roześlij poprawkę.</div>
   {% elif week.status.value == 'PUBLISHED' %}
     <div class="notice notice--ok row-between wrap">
-      <span>Grafik rozesłany (wersja {{ week.published_version }}). W nagłej sytuacji kliknij zmianę, aby ją poprawić.</span>
+      <span>Grafik rozesłany (wersja {{ week.published_version }}).</span>
       <div class="row-gap">
         {% if telegram and linked %}
           <form method="post" action="/tydzien/{{ week.id }}/wyslij-ponownie" data-confirm-title="Wysłać grafik ponownie?" data-confirm="Ta sama wersja grafiku (wersja {{ week.published_version }}) trafi ponownie do {{ linked|length }} os. z Telegramem." data-confirm-ok="Wyślij ponownie">
